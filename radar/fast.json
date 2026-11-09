@@ -88,22 +88,19 @@
     "zscaler"
   ],
   "greenhouse": [
-    "appnovation",
     "aylo",
-    "beyondtrust",
     "braze",
     "capco",
     "catonetworks",
     "censys",
+    "clutch",
     "coconutsoftware",
     "contactmonkey",
     "dropbox",
     "elastic",
-    "fivetran",
     "geotab",
     "gitlab",
     "globalrelay",
-    "instacart",
     "later",
     "okta",
     "stackadapt",
@@ -114,9 +111,8 @@
     "workleap"
   ],
   "lever": [
-    "crypto",
+    "pointclickcare",
     "smiledigitalhealth",
-    "sophos",
     "telesat"
   ],
   "ashby": [
@@ -124,17 +120,16 @@
     "airbyte",
     "benevity",
     "cerebras",
-    "clickhouse",
     "coder",
     "cohere",
     "elevenlabs",
     "facilityos",
     "homebase",
     "influxdata",
-    "lightspeedhq",
     "maintainx",
     "people-culture-talent",
     "reflow",
+    "render",
     "resend",
     "supabase",
     "telus-digital"
@@ -155,6 +150,7 @@
     "GDMSI",
     "Medfar",
     "Scalian",
+    "ServiceNow",
     "Ubisoft2"
   ],
   "breezy": [
@@ -333,17 +329,33 @@
       "tenant": "accenture",
       "cluster": "wd103",
       "site": "AccentureCareers"
+    },
+    {
+      "name": "SOTI",
+      "tenant": "soti",
+      "cluster": "wd3",
+      "site": "Careers"
+    },
+    {
+      "name": "CI Financial",
+      "tenant": "ci",
+      "cluster": "wd3",
+      "site": "CI_FINANCIAL_EXTERNAL_CAREER-SITE"
+    },
+    {
+      "name": "Motorola Solutions",
+      "tenant": "motorolasolutions",
+      "cluster": "wd5",
+      "site": "Careers"
+    },
+    {
+      "name": "State Street",
+      "tenant": "statestreet",
+      "cluster": "wd1",
+      "site": "Global"
     }
   ],
   "phenom": [
-    {
-      "name": "Bell",
-      "base": "https://jobs.bell.ca/ca/en"
-    },
-    {
-      "name": "Air Canada",
-      "base": "https://careers.aircanada.com/ca/en"
-    },
     {
       "name": "Just Eat Takeaway / SkipTheDishes",
       "base": "https://careers.justeattakeaway.com/global/en"
@@ -368,6 +380,10 @@
       "default_location": "Toronto, ON"
     },
     {
+      "name": "Celestica",
+      "base": "https://careers.celestica.com"
+    },
+    {
       "name": "Imperial Oil",
       "base": "https://jobs.exxonmobil.com",
       "default_location": "Canada"
@@ -377,7 +393,14 @@
       "base": "https://jobsearch.alstom.com"
     }
   ],
-  "oracle": [],
+  "oracle": [
+    {
+      "name": "Fortinet",
+      "host": "edel.fa.us2.oraclecloud.com",
+      "site": "CX_2001",
+      "site_number": "CX_2001"
+    }
+  ],
   "jobvite": [],
   "html": [],
   "taleo": [
