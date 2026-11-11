@@ -2455,6 +2455,71 @@ class TestFloorCheck(unittest.TestCase):
             self.assertIn(lane, logq.CADENCE)
 
 
+class TestOverdueLimit(unittest.TestCase):
+    """The rule that decides whether the morning check cries wolf.
+
+    Worth its own tests because the failure mode is not a crash, it is a
+    warning the reader learns to ignore - and a cadence check nobody reads is
+    the same as no cadence check.
+    """
+
+    def test_the_verify_lane_is_not_overdue_overnight(self):
+        """The regression. verify runs :25 08-18, so 18:25 to 08:25 next day
+        is 14h of honest silence; the old flat 13h floor flagged it every
+        morning between 07:25 and 08:25."""
+        limit = logq.overdue_limit(1.0, (8, 18))
+        self.assertGreater(limit, 14.0)
+        self.assertFalse(13.3 > limit)      # the age actually reported
+        self.assertFalse(14.0 > limit)      # the true overnight maximum
+
+    def test_a_dead_hourly_lane_is_still_caught(self):
+        """The floor may not be raised so far that a real stall hides behind
+        it. A lane that misses an entire scheduled day must be flagged."""
+        self.assertGreater(24.0, logq.overdue_limit(1.0, (8, 18)))
+
+    def test_the_window_sets_the_floor_not_the_cadence(self):
+        """Two lanes with the same cadence and different windows must get
+        different floors, which is the whole point of the change."""
+        self.assertGreater(logq.overdue_limit(1.0, (8, 18)),
+                           logq.overdue_limit(1.0, (7, 19)))
+
+    def test_an_all_day_lane_keeps_the_plain_cadence_rule(self):
+        for hours in (24.0, 168.0):
+            self.assertEqual(logq.overdue_limit(hours, None), hours * 2.5)
+
+    def test_a_fast_lane_is_not_judged_the_minute_its_window_shuts(self):
+        """A 5-minute cadence must not mean "overdue 5 minutes after 19:55"."""
+        self.assertGreaterEqual(logq.overdue_limit(5 / 60, (7, 19)), 13.0)
+
+    def test_the_07_19_lanes_keep_the_floor_they_had(self):
+        """fast and daily were never wrong, so the fix must not move them -
+        otherwise it trades one lane's false alarm for another's blind spot."""
+        for hours in (5 / 60, 0.5):
+            self.assertAlmostEqual(logq.overdue_limit(hours, (7, 19)), 13.0)
+
+    def test_every_lane_tolerates_its_own_overnight_gap(self):
+        """Swept across the table rather than spot-checked: any windowed lane
+        whose floor sits below its own overnight gap false-alarms daily."""
+        for lane, (desc, hours, window) in logq.CADENCE.items():
+            if window is None:
+                continue
+            start, end = window
+            self.assertGreater(logq.overdue_limit(hours, window),
+                               24 - (end - start),
+                               f"{lane} will be called overdue every morning")
+
+    def test_the_description_and_the_window_agree(self):
+        """The window is a second copy of what the desc string already says,
+        and a copy that can drift silently is worse than no copy."""
+        for lane, (desc, hours, window) in logq.CADENCE.items():
+            m = re.search(r"(\d\d)-(\d\d)$", desc)
+            if window is None:
+                self.assertIsNone(m, f"{lane} desc names a window, field is None")
+            else:
+                self.assertIsNotNone(m, f"{lane} has a window, desc does not")
+                self.assertEqual((int(m.group(1)), int(m.group(2))), window, lane)
+
+
 class TestFloorCheckExitCodes(unittest.TestCase):
     """watchdog.sh branches on the exit code, and it must be able to tell "the
     sweep collapsed" (1) from "this checker is broken" (2). Folding those
