@@ -73,19 +73,24 @@ JOB_LINK = re.compile(
     r"(job-boards\.greenhouse\.io|boards\.greenhouse\.io|jobs\.lever\.co|"
     r"jobs\.ashbyhq\.com|myworkdayjobs\.com|\.icims\.com|taleo\.net|"
     r"njoyn\.com|dayforcehcm\.com|successfactors|linkedin\.com/jobs|"
-    # Job Bank is the federal posting board, and the one source here that is
-    # neither an ATS product nor an aggregator. Its posting path is
-    # /jobsearch/jobposting/{id}, which slips past every generic rule on this
-    # line: "/jobs/" does not match "/jobsearch/", and the URL contains no
-    # "/job/", "jobid=" or "requisition" anywhere. Without naming it the
-    # extractor returns zero postings from a Job Bank alert while looking like
-    # it parsed the mail fine - a silent miss, not an error.
-    r"jobbank\.gc\.ca/jobsearch/jobposting|"
     r"indeed\.com/(viewjob|rc/clk)|/job/|/jobs/|/careers?/|jobid=|requisition)",
     re.I)
 SKIP_LINK = re.compile(
     r"(unsubscribe|optout|opt-out|preferences|privacy|terms|"
     r"facebook\.com|twitter\.com|x\.com|instagram\.com|youtube\.com|"
+    # Job Bank, dropped from the board list on 2026-11-13 at the user's
+    # request, so the mail lane must not reintroduce it by the back door.
+    # Excluded HERE rather than merely left out of JOB_LINK, because two of
+    # the four extraction paths below (the bare-href and the plain-text
+    # sweeps) consult SKIP_LINK and never JOB_LINK - dropping the positive
+    # pattern alone would have closed the anchor path and left those open.
+    #
+    # Its posting path is /jobsearch/jobposting/{id}, which no generic rule on
+    # the JOB_LINK line matches: "/jobs/" does not match "/jobsearch/", and
+    # the URL carries no "/job/", "jobid=" or "requisition". So this rule is
+    # belt and braces today - it exists so that widening a generic pattern
+    # later cannot quietly start tracking Job Bank again.
+    r"jobbank\.gc\.ca|"
     r"/help|/support|manage-alerts|email-settings)", re.I)
 ANCHOR = re.compile(r"<a\b[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", re.S | re.I)
 

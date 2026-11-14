@@ -205,6 +205,7 @@
     "twilio",
     "ultimate",
     "unbounce",
+    "upgrade",
     "veracode",
     "vercel",
     "versaterm",
@@ -351,6 +352,7 @@
     "mux",
     "mystenlabs",
     "nansen",
+    "nubank",
     "orchard",
     "palmstreet",
     "people-culture-talent",
@@ -892,11 +894,6 @@
     {
       "name": "Paymentus",
       "board": "https://recruiting.ultipro.ca/PAY5000PAYCC/JobBoard/577632a2-3244-45f9-8cc3-e1457962ea52"
-    }
-  ],
-  "jobbank": [
-    {
-      "name": "Job Bank"
     }
   ],
   "html": [
