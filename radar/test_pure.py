@@ -3861,5 +3861,259 @@ class TestWatchdogAlertKey(unittest.TestCase):
         self.assertGreaterEqual(int(m.group(1)), 1)
 
 
+
+class TestRatecheckRecoveryState(unittest.TestCase):
+    """A throttle that has stopped must stop alerting - without going deaf.
+
+    2026-11-18: Workday was paused at 13:30Z and the daily lane dropped to
+    zero 429s on the very next run, but the verdict is computed from the DAY's
+    worst run (488) and the day's lane total (950), both of which stay true
+    until midnight. Every watchdog pass for the rest of the day re-reported a
+    throttle that was already over; three pushes reached the phone for one
+    incident.
+
+    The cheap fix - "the last run was clean, say nothing" - would have been
+    worse than the spam, because a flapping throttle (some runs refused, some
+    served) is exactly what this script exists to catch and one clean run
+    would silence it half the time. So a hold is earned twice: a streak of
+    clean runs AND wall-clock quiet, per lane, with any unrecovered lane
+    vetoing the hold for all of them.
+
+    Everything here pins that asymmetry: easy to alert, hard to go quiet.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rc = _mod("rc_recov", "ratecheck.py")
+
+    # -- helpers ------------------------------------------------------------
+
+    def seq(self, *counts, step=30):
+        """[(utc stamp, 429 count)] oldest first, the last run `step` min ago.
+
+        `step` is the lane's cadence: 30 for the daily sweeps, 5 for the fast
+        lane, which is the whole reason the hold needs a clock as well as a
+        run count.
+        """
+        now = datetime.now(timezone.utc)
+        n = len(counts)
+        return [((now - timedelta(minutes=step * (n - i)))
+                 .strftime("%Y-%m-%dT%H:%MZ"), c)
+                for i, c in enumerate(counts)]
+
+    def state(self, **lanes):
+        return self.rc.recovery_state(lanes, datetime.now(timezone.utc))
+
+    # -- the design ---------------------------------------------------------
+
+    def test_the_whole_design_a_stopped_throttle_recovers(self):
+        """488 429s this morning, four clean sweeps since - not an alert."""
+        quiet, hot = self.state(daily=self.seq(488, 0, 0, 0, 0))
+        self.assertEqual(hot, [])
+        self.assertIn("daily", quiet)
+        runs, mins = quiet["daily"]
+        self.assertEqual(runs, 4)
+        self.assertGreaterEqual(mins, self.rc.RECOVERY_MINUTES)
+
+    def test_the_regression_a_flapping_throttle_never_recovers(self):
+        """The failure mode the naive fix would have introduced.
+
+        Hundreds of 429s this morning, mostly-clean runs since, but one run
+        still being refused. The most recent run is clean, so "last run was
+        clean" would have held the alert on a lane that is still losing
+        postings. The streak resets on that run, so this does not.
+        """
+        quiet, hot = self.state(daily=self.seq(350, 0, 0, 0, 7, 0, 0))
+        self.assertEqual(quiet, {})
+        self.assertEqual(hot, ["daily"])
+
+    def test_a_single_clean_run_is_not_a_recovery(self):
+        quiet, hot = self.state(daily=self.seq(488, 0))
+        self.assertEqual(hot, ["daily"])
+
+    def test_the_run_streak_must_be_long_enough(self):
+        """One short of the threshold holds nothing back."""
+        short = [0] * (self.rc.RECOVERY_RUNS - 1)
+        quiet, hot = self.state(daily=self.seq(488, *short))
+        self.assertEqual(hot, ["daily"], "recovered one run early")
+        quiet, hot = self.state(daily=self.seq(488, *short, 0))
+        self.assertEqual(hot, [])
+
+    def test_the_clock_matters_as_well_as_the_count(self):
+        """The fast lane runs every 5 minutes, so three clean runs is fifteen
+        minutes - no evidence at all that a throttle has lifted. The run count
+        alone would call that recovered; the RECOVERY_MINUTES floor does not.
+        """
+        quiet, hot = self.state(fast=self.seq(362, 0, 0, 0, 0, step=5))
+        self.assertEqual(hot, ["fast"], "15 minutes of quiet is not recovery")
+        enough = [0] * (self.rc.RECOVERY_MINUTES // 5 + 2)
+        quiet, hot = self.state(fast=self.seq(362, *enough, step=5))
+        self.assertEqual(hot, [])
+
+    def test_a_lane_that_has_not_run_since_is_not_recovered(self):
+        """The refresh lane is weekly. If its one run today was throttled,
+        there is no later evidence either way, and "no evidence" is not
+        recovery - it fails toward alerting."""
+        quiet, hot = self.state(refresh=self.seq(9))
+        self.assertEqual(quiet, {})
+        self.assertEqual(hot, ["refresh"])
+
+    def test_one_hot_lane_vetoes_the_hold_for_every_lane(self):
+        """A recovered lane cannot vouch for a lane that is still being
+        refused; main() only holds when still_hot is empty."""
+        quiet, hot = self.state(daily=self.seq(488, 0, 0, 0, 0),
+                                fast=self.seq(0, 0, 40, step=5))
+        self.assertIn("daily", quiet)
+        self.assertEqual(hot, ["fast"])
+
+    def test_a_lane_that_was_never_throttled_today_abstains(self):
+        """It is in neither list: nothing to recover from, and no vote."""
+        quiet, hot = self.state(daily=self.seq(488, 0, 0, 0, 0),
+                                fast=self.seq(0, 0, 0, step=5))
+        self.assertEqual(hot, [])
+        self.assertNotIn("fast", quiet)
+
+    def test_an_unreadable_stamp_is_treated_as_live(self):
+        """A parse failure must not look like quiet. Same direction as every
+        other unknown in here."""
+        quiet, hot = self.state(daily=[("not-a-timestamp", 400),
+                                       ("also-not", 0), ("nope", 0),
+                                       ("still-no", 0)])
+        self.assertEqual(quiet, {})
+        self.assertEqual(hot, ["daily"])
+
+    def test_the_thresholds_cannot_be_quietly_weakened(self):
+        """A floor on the tuning, like the one on PER_SWEEP_ALERT. Dropping
+        these to 1 and 0 restores the exact behaviour these tests exist to
+        prevent, without touching a line of logic."""
+        self.assertGreaterEqual(self.rc.RECOVERY_RUNS, 2)
+        self.assertGreaterEqual(self.rc.RECOVERY_MINUTES, 30)
+
+    # -- day_runs: the clean runs are the point -----------------------------
+
+    def test_day_runs_keeps_the_runs_that_had_no_errors(self):
+        """scan()'s `errs` holds only runs that HAD a 429, so a clean run
+        exists solely as a key in `day_of`. Rebuilding from `errs` alone would
+        make every lane look permanently throttled - no clean run could ever
+        be counted."""
+        day_of = {("daily", "2026-11-18T13:37Z"): "2026-11-18",
+                  ("daily", "2026-11-18T14:07Z"): "2026-11-18",
+                  ("daily", "2026-11-18T14:37Z"): "2026-11-18"}
+        errs = {("daily", "2026-11-18T13:37Z"): 488}
+        got = self.rc.day_runs("2026-11-18", errs, day_of)
+        self.assertEqual(got["daily"], [("2026-11-18T13:37Z", 488),
+                                        ("2026-11-18T14:07Z", 0),
+                                        ("2026-11-18T14:37Z", 0)])
+
+    def test_day_runs_ignores_other_days_and_orders_by_time(self):
+        day_of = {("daily", "2026-11-18T14:07Z"): "2026-11-18",
+                  ("daily", "2026-11-19T00:11Z"): "2026-11-18",
+                  ("daily", "2026-11-17T14:07Z"): "2026-11-17"}
+        got = self.rc.day_runs("2026-11-18", {}, day_of)
+        self.assertEqual([s for s, _ in got["daily"]],
+                         ["2026-11-18T14:07Z", "2026-11-19T00:11Z"])
+        self.assertNotIn("2026-11-17T14:07Z", str(got))
+
+
+class TestRatecheckRecoveryEndToEnd(unittest.TestCase):
+    """The same thing through main(), where the exit code is what matters.
+
+    morning_check, the watchdog and selftest all read the exit code and
+    nothing else, so a recovery that prints nicely and still returns 1 would
+    change nothing at all.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rc = _mod("rc_e2e", "ratecheck.py")
+
+    def run_lane(self, per_run, step=30, argv=("--days", "2", "--quiet")):
+        rc = self.rc
+        d = tempfile.mkdtemp()
+        now = datetime.now(timezone.utc)
+        lines = []
+        for i, n in enumerate(per_run):
+            ts = (now - timedelta(minutes=step * (len(per_run) - i))
+                  ).strftime("%Y-%m-%dT%H:%MZ")
+            lines.append("# Job Radar - NEW SINCE LAST RUN - " + ts)
+            lines += ["- workday/Accenture: HTTPError HTTP Error 429: "
+                      "Too Many Requests"] * n
+        with open(os.path.join(d, "radar.log"), "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        keep = (rc.HERE, rc.LANES, sys.argv)
+        buf = io.StringIO()
+        try:
+            rc.HERE, rc.LANES = d, (("daily", "radar.log"),)
+            sys.argv = ["ratecheck.py"] + list(argv)
+            with contextlib.redirect_stdout(buf):
+                code = rc.main()
+        finally:
+            rc.HERE, rc.LANES, sys.argv = keep
+        return code, buf.getvalue()
+
+    def test_the_regression_a_finished_incident_is_rc_0(self):
+        """488 in one sweep this morning, four clean sweeps since. Before the
+        recovery state this was rc=1 until midnight, which is what sent three
+        pushes for one incident."""
+        code, out = self.run_lane([488, 0, 0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertIn("recovered", out)
+        self.assertNotIn("!!", out)
+
+    def test_a_live_incident_is_still_rc_1(self):
+        code, out = self.run_lane([0, 0, 0, 0, 488])
+        self.assertEqual(code, 1)
+        self.assertIn("!!", out)
+
+    def test_the_held_total_is_still_reported_and_is_todays(self):
+        """The ask was "report the day's total but don't push". The number has
+        to be TODAY's, not the window's - `sum(byday.values())` is three days
+        of history and reads as one day of catastrophe."""
+        code, out = self.run_lane([400, 88, 0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertIn("488", out, "the day's total vanished with the alert")
+
+    def test_the_note_survives_quiet_mode(self):
+        """--quiet is for the watchdog, which logs this line. If it were
+        swallowed the journal would read "no lane is being rate-limited" on a
+        day that absorbed 950 refusals."""
+        code, out = self.run_lane([488, 0, 0, 0, 0],
+                                  argv=("--days", "2", "--quiet"))
+        self.assertEqual(code, 0)
+        self.assertIn("recovered", out)
+        self.assertNotIn("day ", out)        # the table is still suppressed
+
+    def test_recovery_can_only_lower_a_verdict_never_raise_one(self):
+        """A day that never crossed a threshold must stay silent, not acquire
+        a recovery note explaining an alert that never happened."""
+        code, out = self.run_lane([2, 0, 0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "")
+
+    def test_a_flapping_lane_still_alerts_through_main(self):
+        code, out = self.run_lane([350, 0, 0, 0, 7, 0, 0])
+        self.assertEqual(code, 1)
+        self.assertIn("!!", out)
+
+    def test_the_watchdog_logs_the_recovery_note(self):
+        """rc=0 is two different days now, and the watchdog must not print
+        "no lane is being rate-limited" on the one that had an incident."""
+        with open(os.path.join(HERE, "watchdog.sh")) as fh:
+            wd = fh.read()
+        # On "\n  1)", not "1)": the latter matches inside the `2>&1)` of the
+        # command line itself and slices the arm away to nothing.
+        arm = wd.split("ratecheck.py --days 2 --quiet")[1].split("\n  1)")[0]
+        self.assertIn('[ -n "$rl" ]', arm)
+        self.assertIn("echo", arm)
+
+    def test_selftest_surfaces_the_hold_rather_than_claiming_a_clean_day(self):
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        body = st.split('@check(4, "no lane is being rate-limited")')[1]
+        body = body.split("@check(")[0]
+        self.assertIn("-- recovered:", body)
+        self.assertIn("rc == 1", body)       # still fails on a live throttle
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

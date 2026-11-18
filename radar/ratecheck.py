@@ -26,6 +26,12 @@ EXIT CODES, and they are load-bearing:
     1  a lane IS being throttled right now
     2  cannot tell - no sweeps logged in the window
 
+0 covers two different days: one where nothing happened, and one where a
+throttle happened and has since stopped. The verdict is about NOW, so a lane
+that was throttled this morning and has been quiet since reads as 0 - see
+RECOVERY_RUNS below for what "quiet" has to earn. The day's totals are still
+printed either way; it is the alert that is held, not the number.
+
 Until 2026-11-18 this returned 0 in every case. It computed the verdict,
 printed `!! Radar rate-limited`, pushed an ntfy alert, and then threw the
 verdict away, so nothing downstream could act on it. That is how 116,471
@@ -81,6 +87,34 @@ PER_SWEEP_ALERT = 5
 # threshold sits in that gap and fires on all six incidents, none of the
 # quiet days.
 PER_DAY_ALERT = 20
+
+# What a lane has to do to earn a recovery hold.
+#
+# Both thresholds are per-DAY, so they stay true until midnight: on 2026-11-18
+# Workday was paused at 13:30Z and the daily lane went to zero 429s
+# immediately, but the day still held one run of 488 and a lane total of 950,
+# so every watchdog pass for the rest of the day re-reported a throttle that
+# had already stopped. Three pushes landed on the phone for one incident that
+# was over.
+#
+# The naive fix - "the most recent run was clean, say nothing" - is worse than
+# the spam. A throttle that flaps (some runs refused, some served) is the shape
+# this script exists to catch, and one clean run would silence it half the
+# time. So a hold has to be EARNED twice over, by a run count and by a clock:
+#
+#   RECOVERY_RUNS      consecutive clean runs since the lane's last 429
+#   RECOVERY_MINUTES   wall-clock quiet since that 429
+#
+# The two together are deliberately not redundant. The run count alone is
+# cheap for the fast lane - 3 runs is 15 minutes - and the clock alone is
+# cheap for a lane that simply has not run yet. Needing both means the daily
+# lane waits ~90 minutes and 3 runs, the fast lane waits 60 minutes and ~12.
+#
+# Everything about this fails toward ALERTING: a lane that was throttled today
+# and has not run since is not recovered, and one unrecovered lane holds
+# nothing back for any of them.
+RECOVERY_RUNS = 3
+RECOVERY_MINUTES = 60
 
 # A real rate-limit line, not the digits 4-2-9 anywhere in a line. This was
 # `"429" in line` until 2026-10-27, which counted 6 extra "errors" out of 714
@@ -143,6 +177,55 @@ def _local_day(utc_date, utc_hm):
     """
     dt = datetime.strptime(f"{utc_date} {utc_hm}", "%Y-%m-%d %H:%M")
     return dt.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+
+def day_runs(day, errs, day_of):
+    """-> {lane: [(utc stamp, 429 count), ...] in time order} for one day.
+
+    Rebuilt from scan()'s two maps rather than returned by it, because `errs`
+    holds only the runs that HAD an error - the clean runs, which are the whole
+    point here, exist solely as keys in `day_of`. Sorting the stamps as strings
+    is correct: they are `%Y-%m-%dT%H:%MZ`, so a local day that spans two UTC
+    dates still orders properly.
+    """
+    out = collections.defaultdict(list)
+    for (lane, stamp), d in day_of.items():
+        if d == day:
+            out[lane].append((stamp, errs.get((lane, stamp), 0)))
+    return {lane: sorted(v) for lane, v in out.items()}
+
+
+def recovery_state(today, now):
+    """Which throttled lanes have since gone quiet, and which have not.
+
+    today: {lane: [(utc stamp, 429 count), ...]} in time order, one day.
+    now:   tz-aware UTC.
+
+    -> ({lane: (clean runs since, whole minutes since)} that have recovered,
+        [lane, ...] that were throttled today and have NOT)
+
+    A lane with no 429s today appears in neither list - it has nothing to
+    recover from and cannot vote on whether anything else has.
+    """
+    quiet, still_hot = {}, []
+    for lane, seq in sorted(today.items()):
+        hits = [i for i, (_, n) in enumerate(seq) if n]
+        if not hits:
+            continue
+        last = hits[-1]
+        clean = len(seq) - last - 1          # every run after the last 429
+        try:
+            when = datetime.strptime(seq[last][0], "%Y-%m-%dT%H:%MZ").replace(
+                tzinfo=timezone.utc)
+        except ValueError:
+            still_hot.append(lane)           # unreadable stamp: assume live
+            continue
+        mins = (now - when).total_seconds() / 60.0
+        if clean >= RECOVERY_RUNS and mins >= RECOVERY_MINUTES:
+            quiet[lane] = (clean, int(mins))
+        else:
+            still_hot.append(lane)
+    return quiet, still_hot
 
 
 def scan(days, lanes=None):
@@ -241,7 +324,28 @@ def main():
     if worst[0] >= PER_SWEEP_ALERT and not bad:
         say(f"  note   : worst run in window was {worst[0]} on {worst[1]} "
               f"({worst[2]}), but {today} is clean - already fixed")
+    # A throttle that has demonstrably stopped is not a throttle. This runs
+    # only when `bad` is already true, so it can downgrade an alert and can
+    # never raise one.
+    quiet, still_hot = ({}, [])
     if bad:
+        quiet, still_hot = recovery_state(day_runs(today, errs, day_of),
+                                          datetime.now(timezone.utc))
+    held = bool(bad and quiet and not still_hot)
+
+    if held:
+        detail = ", ".join(f"{ln} quiet for {n} runs / {m}m"
+                           for ln, (n, m) in sorted(quiet.items()))
+        # Printed even under --quiet, like the !! line, because it is the
+        # answer to "why am I not being told about 950 429s" - and the
+        # watchdog echoes it into the journal.
+        # TODAY's total, not the window's. `sum(byday.values())` is three
+        # days of history and reads as one day of catastrophe.
+        tot = sum(v for k, v in byday.items() if k[0] == today)
+        print(f"\n  -- recovered: {tot} 429s on {today} "
+              f"(worst run {by_run[0]}, {by_day[2]} lane total {by_day[0]}) "
+              f"but {detail} - not alerting")
+    elif bad:
         if by_run[0] >= PER_SWEEP_ALERT:
             what = f"{by_run[0]} 429s in one {by_run[2]} run"
             lane, total = by_run[2], by_run[1]
@@ -264,12 +368,14 @@ def main():
                             "url": ""}], topic)
             else:
                 print("  (no ntfy topic configured)")
+        if still_hot:
+            say(f"  lanes not recovered: {', '.join(still_hot)}")
     else:
         say(f"\n  OK - no run exceeded {PER_SWEEP_ALERT} rate-limit errors "
               f"and no lane exceeded {PER_DAY_ALERT} in a day")
     # The whole point. A caller that cannot see stdout - cronwrap, selftest,
     # the watchdog, morning_check - learns the verdict from here or not at all.
-    return 1 if bad else 0
+    return 1 if (bad and not held) else 0
 
 
 if __name__ == "__main__":

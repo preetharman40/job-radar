@@ -787,7 +787,7 @@ def _ratecheck():
     """Does the PARSER still read all three lane logs?
 
     Deliberately tolerant of rc=1: being throttled is not a parser fault, and
-    the check that fails on rc=1 is the tier-3 one below. rc=2 does fail here,
+    the check that fails on rc=1 is _not_throttled below. rc=2 does fail here,
     because "no sweeps logged" means this never read anything.
     """
     rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
@@ -822,7 +822,13 @@ def _not_throttled():
     rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
                  "--days", "2", "--quiet", timeout=120)
     if rc == 0:
-        return True, f"no lane over its 429 threshold in 2 days"
+        # rc=0 also covers "throttled earlier today, quiet now" - a pass, but
+        # not the same fact, so the detail says which one it was rather than
+        # printing "no lane over its threshold" about a day with 950 429s.
+        held = next((ln.strip() for ln in out.splitlines()
+                     if "-- recovered:" in ln), None)
+        return True, (held[:140] if held
+                      else "no lane over its 429 threshold in 2 days")
     if rc == 1:
         hit = next((l.strip().lstrip("! ") for l in out.splitlines()
                     if "!!" in l), out.strip())

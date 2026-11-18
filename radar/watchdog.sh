@@ -117,7 +117,16 @@ esac
 before=${#problems[@]}
 rl=$(./ratecheck.py --days 2 --quiet 2>&1)
 case $? in
-  0) echo "  no lane is being rate-limited" ;;
+  # rc=0 is two different days. ratecheck prints nothing under --quiet when
+  # the day was simply clean, and prints its one-line recovery note when a
+  # throttle happened and has since stopped - which belongs in the journal,
+  # because "no lane is being rate-limited" is a misleading thing to log on a
+  # day that absorbed 950 refusals before lunch.
+  0) if [ -n "$rl" ]; then
+       echo "  ${rl#"${rl%%[![:space:]]*}"}"
+     else
+       echo "  no lane is being rate-limited"
+     fi ;;
   1) while IFS= read -r line; do
        line="${line#"${line%%[![:space:]]*}"}"      # ltrim
        [ -n "$line" ] && note "${line#!! }"
