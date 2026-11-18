@@ -8,12 +8,14 @@
 #
 # This lives outside cron on purpose. systemd is PID 1, the user manager runs
 # with Linger=yes so it survives logout, and its timer fires whether or not
-# cron exists. It checks three things cron cannot check about itself:
+# cron exists. It checks five things cron cannot check about itself:
 #
 #   1. cron.service is active
 #   2. the crontab still contains the expected jobs   (a `crontab <file>` typo
 #      silently replaces every line - easy to do, impossible to notice)
 #   3. a full sweep was recorded recently
+#   4. the sweep is still producing jobs, not just running  (floorcheck.py)
+#   5. the boards are still answering, not refusing  (ratecheck.py)
 #
 # Alerts are rate-limited per problem so a persistent outage does not push
 # every 15 minutes for a week.
@@ -25,6 +27,10 @@ STATE=.watchdog_state
 EXPECTED_JOBS=10          # lines in `crontab -l` that invoke this directory
 REALERT_HOURS=6
 problems=()
+# The push title. "IS NOT RUNNING" is right for checks 1-4 and wrong for check
+# 5: a throttled radar is running fine and losing coverage, and a title that
+# cries outage for a non-outage is how a channel stops being read.
+TITLE="JOB RADAR IS NOT RUNNING"
 
 note() { problems+=("$1"); echo "  !! $1"; }
 
@@ -95,6 +101,34 @@ case $? in
   *) note "floorcheck.py could not run: $(echo "$fc" | head -1)" ;;
 esac
 
+# --- 5. are the boards still ANSWERING us? ----------------------------------
+# Checks 1-4 ask "did it run" and "did it produce". A lane can run, exit 0, and
+# produce a plausible shortlist while most of its requests are being refused -
+# the postings simply are not in it, and nothing about the run looks wrong.
+#
+# This is the gap that let the Workday incident run for three days. ratecheck
+# had detected it on the Monday and pushed one alert, but it is a WEEKLY cron
+# lane, so after that single notification the next look was six days away. The
+# watchdog fires every 15 minutes off a systemd timer, which is the right
+# cadence for something that starts on a Sunday.
+#
+# Same exit-code split as floorcheck: 1 is the condition, 2 is a broken
+# checker, and they get different messages.
+before=${#problems[@]}
+rl=$(./ratecheck.py --days 2 --quiet 2>&1)
+case $? in
+  0) echo "  no lane is being rate-limited" ;;
+  1) while IFS= read -r line; do
+       line="${line#"${line%%[![:space:]]*}"}"      # ltrim
+       [ -n "$line" ] && note "${line#!! }"
+     done <<<"$rl" ;;
+  *) note "ratecheck.py could not run: $(echo "$rl" | head -1)" ;;
+esac
+# Only rate limiting fired, so do not shout "NOT RUNNING" about a radar that is.
+if [ "$before" -eq 0 ] && [ ${#problems[@]} -gt 0 ]; then
+  TITLE="JOB RADAR IS BEING RATE-LIMITED"
+fi
+
 [ ${#problems[@]} -eq 0 ] && exit 0
 
 # --- alert, rate-limited ---------------------------------------------------
@@ -109,7 +143,7 @@ if [ $((now - last)) -lt $((REALERT_HOURS * 3600)) ]; then
 fi
 
 body=$(printf '%s\n' "${problems[@]}")
-if ./notify_send.py --title "JOB RADAR IS NOT RUNNING" \
+if ./notify_send.py --title "$TITLE" \
      --message "$body" --priority 5 --tags rotating_light; then
   echo "  alert pushed"
   # Only record the rate-limit stamp when the alert ACTUALLY went out.

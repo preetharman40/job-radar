@@ -2573,6 +2573,139 @@ class TestFloorCheckExitCodes(unittest.TestCase):
 
 
 
+class TestRatecheckExitCodes(unittest.TestCase):
+    """The checker that watched 116,471 rate-limit errors go by.
+
+    Between 2026-11-15 and 2026-11-18 every Workday board refused most of our
+    requests. ratecheck detected it correctly and printed it correctly, then
+    `return 0` threw the verdict away, so cronwrap logged the lane as success,
+    selftest's tier-4 check asserted only that the parser produced output, and
+    morning_check printed VERDICT: clean for three days.
+
+    These tests pin the contract that was missing: 0 clean, 1 throttled, 2
+    cannot assess - and that each of the three consumers reads it.
+    """
+
+    rc_mod = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rc_mod = _mod("rcheck", "ratecheck.py")
+
+    def _run(self, per_run, argv=("--days", "2", "--quiet")):
+        """per_run: 429 counts, one entry per synthetic sweep."""
+        rc_mod = self.rc_mod
+        d = tempfile.mkdtemp()
+        now = datetime.now(timezone.utc)
+        lines = []
+        for i, n in enumerate(per_run):
+            ts = (now - timedelta(minutes=30 * (len(per_run) - i))
+                  ).strftime("%Y-%m-%dT%H:%MZ")
+            lines.append("# Job Radar - NEW SINCE LAST RUN - " + ts)
+            lines += ["- workday/TC Energy: HTTPError HTTP Error 429: "
+                      "Too Many Requests"] * n
+        with open(os.path.join(d, "radar.log"), "w") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+        keep = (rc_mod.HERE, rc_mod.LANES, sys.argv)
+        buf = io.StringIO()
+        try:
+            rc_mod.HERE = d
+            rc_mod.LANES = (("daily", "radar.log"),)
+            sys.argv = ["ratecheck.py"] + list(argv)
+            with contextlib.redirect_stdout(buf):
+                code = rc_mod.main()
+        finally:
+            rc_mod.HERE, rc_mod.LANES, sys.argv = keep
+        return code, buf.getvalue()
+
+    def test_a_quiet_lane_is_rc_0(self):
+        code, out = self._run([0, 0, 0])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "")          # --quiet means quiet
+
+    def test_the_regression_a_throttled_lane_cannot_return_0(self):
+        """The exact shape of the incident: one sweep with hundreds of 429s.
+        This returned 0 before 2026-11-18, which is why nothing reported it."""
+        code, out = self._run([0, 0, 350])
+        self.assertNotEqual(code, 0, "a throttled lane reported success")
+        self.assertEqual(code, 1)
+        self.assertIn("rate-limited", out)
+
+    def test_one_bad_sweep_trips_the_per_run_threshold(self):
+        code, _ = self._run([0, self.rc_mod.PER_SWEEP_ALERT])
+        self.assertEqual(code, 1)
+
+    def test_a_slow_bleed_trips_the_per_day_threshold(self):
+        """Every run under the per-run threshold, the day far over its own.
+        This is the fast lane's shape of trouble and the per-run count alone
+        is blind to it."""
+        per = self.rc_mod.PER_SWEEP_ALERT - 2
+        runs = [per] * (self.rc_mod.PER_DAY_ALERT // per + 2)
+        self.assertLess(per, self.rc_mod.PER_SWEEP_ALERT)
+        self.assertGreater(sum(runs), self.rc_mod.PER_DAY_ALERT)
+        code, _ = self._run(runs)
+        self.assertEqual(code, 1)
+
+    def test_no_sweeps_is_rc_2_not_rc_0(self):
+        """"Nothing logged" must not read as "nothing wrong" - that is the
+        same conflation of absence and evidence the verify lane avoids."""
+        code, out = self._run([])
+        self.assertEqual(code, 2)
+        self.assertIn("no sweeps", out)
+
+    def test_the_thresholds_are_still_protective(self):
+        """A floor on the tuning. Raising these silently is how this check
+        stops firing without anyone editing its logic."""
+        self.assertLessEqual(self.rc_mod.PER_SWEEP_ALERT, 5)
+        self.assertLessEqual(self.rc_mod.PER_DAY_ALERT, 20)
+
+    def test_the_watchdog_branches_on_all_three_codes(self):
+        """15-minute detection. ratecheck's own cron lane is WEEKLY, so after
+        its single Monday alert the next look was six days away."""
+        with open(os.path.join(HERE, "watchdog.sh")) as fh:
+            wd = fh.read()
+        self.assertIn("./ratecheck.py --days 2 --quiet", wd)
+        arm = wd.split("ratecheck.py --days 2 --quiet")[1][:700]
+        for code in ("0)", "1)", "*)"):
+            self.assertIn(code, arm)
+        self.assertIn("note", arm)
+
+    def test_the_morning_check_fails_the_verdict_on_it(self):
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        self.assertRegex(mc, r"\./ratecheck\.py --days 2 \|\| bad=1")
+
+    def test_a_throttled_board_does_not_block_commits(self):
+        """The condition check must stay OUT of the commit-gating tiers.
+
+        The pre-commit hook runs `selftest.py --quick`, which is tiers 1-3, and
+        refuses the commit on failure. Being throttled by a third party is a
+        fact about the world, not a defect in the diff - gating commits on it
+        means a live incident blocks the very commit that fixes the
+        monitoring. The system-health watchers read ratecheck directly
+        instead, which the two tests above pin.
+        """
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn('@check(4, "no lane is being rate-limited")', st)
+        for tier in (1, 2, 3):
+            self.assertNotIn('@check(%d, "no lane is being rate-limited")'
+                             % tier, st)
+
+    def test_the_full_selftest_still_fails_on_it(self):
+        """Tier 4 must still be a REAL assertion, not the old parser-only
+        check that printed the emergency inside a PASS line."""
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        # To the next decorator, not a fixed slice: the docstring explaining
+        # the tier choice is longer than any window worth guessing.
+        body = st.split('@check(4, "no lane is being rate-limited")')[1]
+        body = body.split("@check(")[0]
+        self.assertIn("rc == 1", body)
+        self.assertIn("return False", body)
+
+
+
 
 # ------------------------------------------------------- board-add journal --
 

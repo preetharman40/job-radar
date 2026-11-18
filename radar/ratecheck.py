@@ -18,6 +18,27 @@ next to its own history.
 
     python3 ratecheck.py            # last 7 days
     python3 ratecheck.py --days 3 --notify
+    python3 ratecheck.py --quiet    # one line, for the watchdog
+
+EXIT CODES, and they are load-bearing:
+
+    0  no lane is being throttled
+    1  a lane IS being throttled right now
+    2  cannot tell - no sweeps logged in the window
+
+Until 2026-11-18 this returned 0 in every case. It computed the verdict,
+printed `!! Radar rate-limited`, pushed an ntfy alert, and then threw the
+verdict away, so nothing downstream could act on it. That is how 116,471
+rate-limit errors over three days reached no report: cronwrap recorded the
+lane as rc=0 (success), selftest's check asserted only that the parser
+produced output and so passed while printing the emergency in its own detail
+string, and morning_check.sh therefore printed `VERDICT: clean`. Four layers
+read the number and none of them could fail on it.
+
+1 and 2 are kept apart for the same reason floorcheck keeps them apart: "the
+boards are throttling us" and "this checker is broken" need different
+responses, and folding them together lets a bug in here impersonate the
+outage it exists to find.
 """
 import argparse
 import collections
@@ -170,11 +191,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--notify", action="store_true")
+    ap.add_argument("--quiet", action="store_true",
+                    help="print only the alert line, for the watchdog")
     a = ap.parse_args()
+    # `say` swallows the table and the tallies under --quiet; the `!!` line and
+    # the no-sweeps line are printed unconditionally, because they are the two
+    # things a caller that asked for silence still needs to hear.
+    say = (lambda *x, **k: None) if a.quiet else print
     runs, errs, boards, worst, day_of = scan(a.days)
     if not runs:
         print(f"  no sweeps logged in the last {a.days} days")
-        return 0
+        return 2
 
     # Both tallies are per (day, LANE), never per day. 26 daily sweeps and 156
     # fast runs summed into one row would hide a throttled fast lane inside a
@@ -185,17 +212,17 @@ def main():
         key = (day_of.get(k, k[1][:10]), k[0])
         byday[key] += v
         worst_of[key] = max(worst_of[key], v)
-    print(f"  {'day':12}{'lane':10}{'runs':>7}{'429s':>7}{'worst run':>11}")
+    say(f"  {'day':12}{'lane':10}{'runs':>7}{'429s':>7}{'worst run':>11}")
     for key in sorted(runs):
-        print(f"  {key[0]:12}{key[1]:10}{runs[key]:>7}"
+        say(f"  {key[0]:12}{key[1]:10}{runs[key]:>7}"
               f"{byday.get(key, 0):>7}{worst_of.get(key, 0):>11}")
-    print(f"\n  {sum(runs.values())} runs over "
+    say(f"\n  {sum(runs.values())} runs over "
           f"{len({k[1] for k in runs})} lanes, "
           f"{sum(byday.values())} rate-limit errors")
     if boards:
-        print("  boards affected:")
+        say("  boards affected:")
         for b, c in boards.most_common(8):
-            print(f"    {b:28} {c}")
+            say(f"    {b:28} {c}")
 
     # Only alert on CURRENT trouble. The first version flagged the worst sweep
     # anywhere in the window, so after the :07/:37 offset fixed the collision on
@@ -212,7 +239,7 @@ def main():
     by_day = max((t, w, ln) for w, t, ln in hot)
     bad = by_run[0] >= PER_SWEEP_ALERT or by_day[0] >= PER_DAY_ALERT
     if worst[0] >= PER_SWEEP_ALERT and not bad:
-        print(f"  note   : worst run in window was {worst[0]} on {worst[1]} "
+        say(f"  note   : worst run in window was {worst[0]} on {worst[1]} "
               f"({worst[2]}), but {today} is clean - already fixed")
     if bad:
         if by_run[0] >= PER_SWEEP_ALERT:
@@ -238,9 +265,11 @@ def main():
             else:
                 print("  (no ntfy topic configured)")
     else:
-        print(f"\n  OK - no run exceeded {PER_SWEEP_ALERT} rate-limit errors "
+        say(f"\n  OK - no run exceeded {PER_SWEEP_ALERT} rate-limit errors "
               f"and no lane exceeded {PER_DAY_ALERT} in a day")
-    return 0
+    # The whole point. A caller that cannot see stdout - cronwrap, selftest,
+    # the watchdog, morning_check - learns the verdict from here or not at all.
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

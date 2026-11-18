@@ -748,10 +748,50 @@ def _logq():
 
 @check(4, "ratecheck parses every lane log")
 def _ratecheck():
+    """Does the PARSER still read all three lane logs?
+
+    Deliberately tolerant of rc=1: being throttled is not a parser fault, and
+    the check that fails on rc=1 is the tier-3 one below. rc=2 does fail here,
+    because "no sweeps logged" means this never read anything.
+    """
     rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
                  "--days", "3", timeout=120)
-    return rc == 0 and ("rate-limit errors" in out or "no sweeps" in out), \
+    return rc in (0, 1) and "rate-limit errors" in out, \
         (out.strip().splitlines()[-1][:90] if out.strip() else f"rc={rc}")
+
+
+@check(4, "no lane is being rate-limited")
+def _not_throttled():
+    """Are the boards currently refusing our requests?
+
+    Between 2026-11-15 and 2026-11-18 the radar logged 116,471 rate-limit
+    errors against Workday, every sweep lost most of its Workday coverage, and
+    morning_check printed VERDICT: clean three days running. Nothing could fail
+    on it: ratecheck returned 0 whatever it found, and the only check that
+    looked at 429s asserted merely that the parser had produced output.
+
+    Tier 4 ON PURPOSE, which is the opposite of where this started. Tiers 1-3
+    gate commits - the pre-commit hook runs `selftest.py --quick` and refuses
+    the commit if it fails - and being throttled by a third party is a fact
+    about the world, not a defect in the diff. Putting it in tier 3 meant a
+    live incident blocked every commit, including the commit fixing the
+    monitoring, which is precisely when you need to be able to land code.
+
+    So the commit gate stays about code, and the two things that watch the
+    SYSTEM read ratecheck directly and promptly: morning_check.sh section 7
+    (which sets its verdict from this exit code) and watchdog.sh check 5,
+    every 15 minutes off the systemd timer. The weekly ratecheck cron lane
+    stays as the backstop it always was.
+    """
+    rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
+                 "--days", "2", "--quiet", timeout=120)
+    if rc == 0:
+        return True, f"no lane over its 429 threshold in 2 days"
+    if rc == 1:
+        hit = next((l.strip().lstrip("! ") for l in out.splitlines()
+                    if "!!" in l), out.strip())
+        return False, hit[:140]
+    return False, f"ratecheck could not assess (rc={rc}) {out.strip()[:70]}"
 
 
 # -------------------------------------------------------------------- main --

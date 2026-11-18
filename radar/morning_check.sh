@@ -45,7 +45,18 @@ echo
 echo "---- 6. sweep output levels ----"
 ./floorcheck.py || bad=1
 echo
-echo "---- 7. boards the mail lane added itself ----"
+echo "---- 7. are the boards answering, or refusing us? ----"
+# Section 1 already prints a 429 COUNT, and that was not enough: it is one
+# number in a table of six lanes, it never set `bad`, and so this report said
+# VERDICT: clean on 2026-11-16 and -17 while the radar was absorbing 60,000
+# rate-limit errors a day and losing most of its Workday coverage. A number
+# nothing can fail on is decoration.
+#
+# ratecheck now exits 1 when a lane is over threshold, so this both shows the
+# affected boards - which is what you need to act - and flips the verdict.
+./ratecheck.py --days 2 || bad=1
+echo
+echo "---- 8. boards the mail lane added itself ----"
 # The 19:52 inbox lane resolves employers from the mail to their own ATS board
 # and appends them to targets.json with no human in the loop. Before this
 # section, `git status` was the only place that showed up - so a live Toronto
