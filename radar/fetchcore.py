@@ -26,8 +26,29 @@ from html import unescape as html_unescape
 from datetime import datetime, timezone
 
 
-__all__ = ["UA", "TAG", "days_ago", "drop_scripts", "get_text", "job",
-           "long_date", "req", "strip_html"]
+__all__ = ["UA", "TAG", "BoardGone", "days_ago", "drop_scripts", "get_text",
+           "job", "long_date", "req", "strip_html"]
+
+
+class BoardGone(Exception):
+    """The ATS says this board does not exist - as distinct from empty.
+
+    Some platforms answer a deleted or renamed token with HTTP 200 and an empty
+    result rather than a 404, which makes "the company moved ATS" look
+    identical to "the company has nothing open right now". Ashby is the clearest
+    case: a real but empty board returns `jobBoard: {jobPostings: []}` while a
+    bogus token returns `jobBoard: null`, both inside a 200. targets.json's
+    _confluent_note has recorded that distinction since October, but the adapter
+    collapsed both into an empty list, so a vanished board was filed as "used to
+    return 14, now 0" - a regression to investigate - instead of "the token is
+    gone" - a board to repoint. ashby/maple went missing that way on 2026-11-14
+    and was only found by hand on the 18th.
+
+    Raising a NAMED exception rather than returning [] puts a vanished board in
+    front of board_health's error path, where ERRORS_BEFORE_ALERT and the
+    triage in _classify can act on it. Any adapter whose platform can report a
+    missing board inside a 200 should raise this.
+    """
 
 UA = {
     "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "

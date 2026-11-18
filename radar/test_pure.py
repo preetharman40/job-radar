@@ -3157,5 +3157,431 @@ class TestGoneDecision(unittest.TestCase):
         self.assertGreaterEqual(self.vt.HOURS_BEFORE_GONE, 48)
 
 
+
+class TestBoardHealthTriage(unittest.TestCase):
+    """A fetch error's remedy depends entirely on WHY it failed.
+
+    Before 2026-11-18 board_health printed every failing board in one list
+    headed "the token is probably gone, prune them". On that morning the list
+    was 31 boards: 29 Workday tenants in an IP-wide Cloudflare throttle, whose
+    tokens were perfect and four of which still held last_count=300, plus one
+    real 404 and one long-standing 403. Following the instruction would have
+    deleted the best boards on the radar.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bh = _mod("bhealth", "board_health.py")
+
+    # --- the classifier -----------------------------------------------------
+    def test_a_404_is_a_dead_token(self):
+        self.assertEqual(self.bh.classify("HTTP 404", 404), "gone")
+
+    def test_a_410_is_a_dead_token(self):
+        self.assertEqual(self.bh.classify("HTTP 410", 410), "gone")
+
+    def test_boardgone_is_a_dead_token(self):
+        """Ashby reports a missing board inside an HTTP 200, so it arrives as a
+        named exception with no status code at all."""
+        self.assertEqual(self.bh.classify("BoardGone", None), "gone")
+
+    def test_the_regression_a_429_is_not_a_dead_token(self):
+        """The whole point. 29 of the 31 boards on 2026-11-18 were this."""
+        self.assertEqual(self.bh.classify("HTTP 429", 429), "refused")
+
+    def test_a_403_is_not_a_dead_token(self):
+        self.assertEqual(self.bh.classify("HTTP 403", 403), "refused")
+
+    def test_a_503_is_not_a_dead_token(self):
+        self.assertEqual(self.bh.classify("HTTP 503", 503), "refused")
+
+    def test_a_timeout_is_unclear_not_gone(self):
+        """No status means no verdict. Failing toward "look" rather than
+        "prune" is the safe direction for an irreversible action."""
+        for name in ("TimeoutError", "URLError", "JSONDecodeError",
+                     "ConnectionResetError"):
+            self.assertEqual(self.bh.classify(name, None), "unclear", name)
+
+    def test_a_healthy_last_count_does_not_veto_a_404(self):
+        """classify() is deliberately code-only and takes no count.
+
+        "It returned 22 postings yesterday, so it cannot be dead" is wrong in
+        exactly the case that matters: an ATS migration leaves the old board
+        404ing the morning after it last worked, which is how greenhouse/
+        mindbody read when it was found."""
+        import inspect
+        params = inspect.signature(self.bh.classify).parameters
+        self.assertEqual(list(params), ["err", "code"])
+
+    # --- the messages, which are the part that was wrong --------------------
+    def test_only_the_gone_bucket_is_ever_told_to_prune(self):
+        for bucket, (_, remedy) in self.bh.TRIAGE_MSG.items():
+            if bucket == "gone":
+                continue
+            self.assertNotIn("prune them", remedy,
+                             f"{bucket} must not be told to prune")
+
+    def test_a_refused_board_is_explicitly_told_not_to_prune(self):
+        _, remedy = self.bh.TRIAGE_MSG["refused"]
+        self.assertIn("do NOT prune", remedy)
+
+    def test_every_classifier_outcome_has_a_message(self):
+        """A bucket with no entry here would KeyError in the report, turning a
+        monitoring run into a crash."""
+        outcomes = {self.bh.classify(e, c) for e, c in
+                    [("HTTP 404", 404), ("HTTP 410", 410), ("BoardGone", None),
+                     ("HTTP 403", 403), ("HTTP 429", 429), ("HTTP 503", 503),
+                     ("TimeoutError", None), ("HTTP 418", 418)]}
+        self.assertTrue(outcomes <= set(self.bh.TRIAGE_MSG), outcomes)
+
+    def test_the_two_code_lists_do_not_overlap(self):
+        """A code in both would make the verdict depend on check order."""
+        self.assertFalse(set(self.bh.GONE_CODES) & set(self.bh.REFUSED_CODES))
+
+    def test_429_is_not_in_the_gone_list(self):
+        """Stated separately from the classifier test: this is the one-line
+        edit that would silently restore the whole defect."""
+        self.assertNotIn(429, self.bh.GONE_CODES)
+        self.assertIn(429, self.bh.REFUSED_CODES)
+
+    # --- sample() has to carry the code out ---------------------------------
+    def test_sample_keeps_the_http_status(self):
+        import urllib.error
+        def boom(tok):
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None)
+        src, name, n, err, code = self.bh.sample(("greenhouse", "x", boom))
+        self.assertIsNone(n)
+        self.assertEqual(code, 429)
+        self.assertEqual(err, "HTTP 429")
+        self.assertEqual(self.bh.classify(err, code), "refused")
+
+    def test_sample_names_boardgone_when_there_is_no_status(self):
+        def boom(tok):
+            raise fc.BoardGone("ashby/maple: jobBoard is null")
+        _, _, n, err, code = self.bh.sample(("ashby", "maple", boom))
+        self.assertIsNone(n)
+        self.assertIsNone(code)
+        self.assertEqual(err, "BoardGone")
+        self.assertEqual(self.bh.classify(err, code), "gone")
+
+    def test_sample_still_reports_a_working_board(self):
+        src, name, n, err, code = self.bh.sample(
+            ("lever", "ok", lambda tok: [1, 2, 3]))
+        self.assertEqual((n, err, code), (3, None, None))
+
+    def test_a_non_integer_code_attribute_does_not_become_a_status(self):
+        """Plenty of exceptions carry a `code` that is not an HTTP status -
+        a signal number, an errno, a string. Reading one as a status could
+        classify a crash as a dead token."""
+        class Weird(Exception):
+            code = "EPIPE"
+        def boom(tok):
+            raise Weird()
+        _, _, _, err, code = self.bh.sample(("x", "y", boom))
+        self.assertIsNone(code)
+        self.assertEqual(err, "Weird")
+        self.assertEqual(self.bh.classify(err, code), "unclear")
+
+
+class TestAshbyMissingBoard(unittest.TestCase):
+    """Ashby answers HTTP 200 for a board that does not exist.
+
+    `jobBoard: null` means no such board; `jobBoard: {jobPostings: []}` means a
+    real board with nothing open. targets.json's _confluent_note has recorded
+    that distinction since October, but the adapter collapsed both to [] - so
+    when ashby/maple vanished on 2026-11-14 it was filed as "used to return 14,
+    now 0", a regression to investigate, rather than a token to repoint. It was
+    found by hand four days later.
+    """
+
+    def setUp(self):
+        self.ab = adapters.ashby
+        self._req = self.ab.req
+        self._wait = self.ab.wait
+        self.ab.wait = lambda: None          # no 0.8s sleep in a unit test
+
+    def tearDown(self):
+        self.ab.req = self._req
+        self.ab.wait = self._wait
+
+    def test_a_null_jobboard_raises_boardgone(self):
+        self.ab.req = lambda *a, **k: {"data": {"jobBoard": None}}
+        with self.assertRaises(fc.BoardGone):
+            self.ab.fetch_ashby("maple")
+
+    def test_an_empty_board_is_not_boardgone(self):
+        """greenhouse/confluent is deliberately empty and must stay quiet."""
+        self.ab.req = lambda *a, **k: {"data": {"jobBoard": {"jobPostings": []}}}
+        self.assertEqual(self.ab.fetch_ashby("confluent"), [])
+
+    def test_a_graphql_error_is_not_reported_as_a_missing_board(self):
+        """`data: null` means the QUERY failed - a bug in our own query, which
+        is what zeroed every Ashby board when publishedDate was asked for at
+        board level. It must be loud, but it must not say the board is gone."""
+        self.ab.req = lambda *a, **k: {
+            "data": None, "errors": [{"message": "Cannot query publishedDate"}]}
+        with self.assertRaises(Exception) as cm:
+            self.ab.fetch_ashby("anything")
+        self.assertNotIsInstance(cm.exception, fc.BoardGone)
+        self.assertIn("GraphQL", str(cm.exception))
+
+    def test_a_live_board_still_parses(self):
+        self.ab.req = lambda *a, **k: {"data": {"jobBoard": {"jobPostings": [
+            {"id": "abc", "title": "SRE", "locationName": "Toronto",
+             "secondaryLocations": [{"locationName": "Remote"}]}]}}}
+        out = self.ab.fetch_ashby("sophos")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["title"], "SRE")
+        self.assertIn("Toronto", out[0]["location"])
+        self.assertIn("Remote", out[0]["location"])
+
+    def test_boardgone_is_exported_for_other_adapters(self):
+        """Any platform that can report a missing board inside a 200 should
+        raise this, so it belongs to fetchcore rather than to one adapter.
+
+        __all__ is read from the SOURCE here, not as fc.__all__. The boundary
+        check in selftest.py walks this file's AST and rejects any cross-module
+        read of a name that is not itself in the target's __all__ - and
+        "__all__" is not in __all__, so touching the attribute failed that
+        check on the first attempt. Reading the text asserts the same thing
+        without claiming an export that does not exist.
+        """
+        with open(os.path.join(HERE, "fetchcore.py")) as fh:
+            src = fh.read()
+        declared = re.search(r"__all__ = \[(.*?)\]", src, re.S).group(1)
+        self.assertIn('"BoardGone"', declared)
+        self.assertTrue(issubclass(fc.BoardGone, Exception))
+
+
+class TestRepointedBoards(unittest.TestCase):
+    """The three ATS migrations found on 2026-11-18.
+
+    All three had sat returning zero for days. A board that moves platform is
+    invisible to every check here - the old token still answers, just with
+    nothing in it - so these are pinned by name to make a careless revert fail
+    rather than go quiet.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            cls.tg = json.load(fh)
+
+    def test_sophos_moved_from_lever_to_ashby(self):
+        self.assertIn("sophos", self.tg["ashby"])
+        self.assertNotIn("sophos", self.tg["lever"])
+
+    def test_mindbody_moved_from_greenhouse_to_ashby(self):
+        self.assertIn("mindbody", self.tg["ashby"])
+        self.assertNotIn("mindbody", self.tg["greenhouse"])
+
+    def test_maple_moved_from_ashby_to_lever_under_a_new_token(self):
+        """The token changed too: maple -> getmaple."""
+        self.assertIn("getmaple", self.tg["lever"])
+        self.assertNotIn("maple", self.tg["ashby"])
+
+    def test_sophos_is_still_a_devops_vendor(self):
+        """devops_vendors is a scoring list, not a board list - repointing the
+        board must not have disturbed the +4 vendor bonus."""
+        self.assertIn("sophos", self.tg["devops_vendors"])
+
+    def test_no_platform_lists_the_same_token_twice(self):
+        """Within one platform a repeated token is double-polling: two fetches
+        per sweep for one board, two identical result sets into the dedupe.
+
+        Scoped PER PLATFORM on purpose. The first version of this test asserted
+        no token appeared on two different platforms, on the theory that a
+        board left behind after a migration would show up that way - and it
+        failed on four live pairs that are simply different companies sharing a
+        name. greenhouse/d2l is Desire2Learn in Kitchener, Ontario; lever/d2l
+        is an unrelated San Francisco company. Same for orchard (greenhouse +
+        ashby), porter and super (greenhouse + lever): all eight boards return
+        postings and none of them is stale. ATS tokens are namespaced by
+        platform, so a collision across two of them carries no information.
+        """
+        import collections
+        for src in adapters.ADAPTERS:
+            toks = [t for t in self.tg.get(src, []) if isinstance(t, str)]
+            dupes = {t: n for t, n in collections.Counter(toks).items() if n > 1}
+            self.assertEqual(dupes, {}, f"{src} lists a token twice: {dupes}")
+
+
+class TestBoardHealthOnAFreshDatabase(unittest.TestCase):
+    """board_health has to survive a database it creates itself.
+
+    Both bugs here were invisible on the live DB and fatal anywhere else, and
+    both were found on 2026-11-18 by pointing this test at a temp file:
+
+      * db()'s CREATE TABLE never learned about the `errors` column, which had
+        been added to the live table by hand. The next query died with
+        "no such column: errors".
+      * the sweeps query was unguarded, so a database whose poller has never
+        run crashed instead of printing "has the poller run?" - the exact case
+        that message exists for.
+    """
+
+    def setUp(self):
+        self.bh = _mod("bhealth_fresh", "board_health.py")
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, "fresh.sqlite3")
+        self.tgt = os.path.join(self.tmp, "targets.json")
+        # _mod gives a fresh board_health, but `bh.jr` and `bh.adapters` are
+        # the SAME module objects every other test in this file uses - they
+        # come out of sys.modules. Writing to them without restoring pointed
+        # job_radar at a temp database and replaced ADAPTERS wholesale, which
+        # failed 12 unrelated tests the first time this class was written.
+        self._saved = (self.bh.jr.DB, self.bh.jr.TARGETS,
+                       self.bh.jr.ntfy_topic, self.bh.jr.notify,
+                       self.bh.adapters.ADAPTERS)
+        self.bh.jr.DB = self.db
+        self.bh.jr.TARGETS = self.tgt
+
+    def tearDown(self):
+        (self.bh.jr.DB, self.bh.jr.TARGETS, self.bh.jr.ntfy_topic,
+         self.bh.jr.notify, self.bh.adapters.ADAPTERS) = self._saved
+
+    def _cols(self):
+        c = sqlite3.connect(self.db)
+        try:
+            return [r[1] for r in c.execute("PRAGMA table_info(board_health)")]
+        finally:
+            c.close()
+
+    def test_a_database_it_creates_has_the_errors_column(self):
+        self.bh.db().close()
+        self.assertIn("errors", self._cols())
+
+    def test_a_legacy_table_gets_the_column_added(self):
+        """CREATE TABLE IF NOT EXISTS does nothing to a table that is already
+        there, so a DB made before the column existed needs the ALTER."""
+        c = sqlite3.connect(self.db)
+        c.execute("CREATE TABLE board_health(board TEXT PRIMARY KEY, platform "
+                  "TEXT, last_count INTEGER, best_count INTEGER, "
+                  "zeroes INTEGER DEFAULT 0, checked TEXT)")
+        c.commit()
+        c.close()
+        self.assertNotIn("errors", self._cols())
+        self.bh.db().close()
+        self.assertIn("errors", self._cols())
+
+    def test_the_migration_is_idempotent(self):
+        """Every run after the first re-issues the ALTER and must not care."""
+        for _ in range(3):
+            self.bh.db().close()
+        self.assertEqual(self._cols().count("errors"), 1)
+
+    def test_a_missing_sweeps_table_reports_rather_than_crashes(self):
+        with open(self.tgt, "w") as fh:
+            json.dump({"greenhouse": ["ok"]}, fh)
+        self.bh.jr.ntfy_topic = lambda: None
+        self.bh.adapters.ADAPTERS = {"greenhouse": lambda tok: [1, 2]}
+        out = io.StringIO()
+        sys.argv = ["board_health.py", "--workers", "1"]
+        with contextlib.redirect_stdout(out):
+            rc = self.bh.main()
+        self.assertEqual(rc, 0)
+        self.assertIn("has the poller run?", out.getvalue())
+
+
+class TestBoardHealthReportSeparatesRemedies(unittest.TestCase):
+    """End to end over the real main(), replaying 2026-11-18.
+
+    A throttled platform, two genuinely dead tokens and one timeout must come
+    out as three blocks with three different instructions, and the push must
+    name them separately - not as one number, which is what "31 failing to
+    fetch" was.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import urllib.error
+        bh = _mod("bhealth_e2e", "board_health.py")
+        cls.bh = bh
+        # Same shared-singleton trap as the class above; see its setUp.
+        cls._saved = (bh.jr.DB, bh.jr.TARGETS, bh.jr.ntfy_topic, bh.jr.notify,
+                      bh.adapters.ADAPTERS)
+        cls.tmp = tempfile.mkdtemp()
+        bh.jr.DB = os.path.join(cls.tmp, "t.sqlite3")
+        bh.jr.TARGETS = os.path.join(cls.tmp, "targets.json")
+        with open(bh.jr.TARGETS, "w") as fh:
+            json.dump({"workday": [{"name": n, "tenant": "t", "cluster": "wd3",
+                                    "site": "s"} for n in
+                                   ("RBC", "BMO", "TD Bank", "CIBC")],
+                       "greenhouse": ["mindbody", "healthy"],
+                       "ashby": ["maple"], "lever": ["flaky"]}, fh)
+        cls.pushed = []
+        bh.jr.ntfy_topic = lambda: "fake"
+        bh.jr.notify = lambda jobs, topic: cls.pushed.append(jobs[0]["title"])
+
+        def fake(src, tok):
+            name = tok.get("name") if isinstance(tok, dict) else tok
+            if src == "workday":
+                raise urllib.error.HTTPError("u", 429, "Too Many", {}, None)
+            if name == "mindbody":
+                raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+            if name == "maple":
+                raise fc.BoardGone("ashby/maple: jobBoard is null")
+            if name == "flaky":
+                raise TimeoutError("timed out")
+            return [1] * 22
+        bh.adapters.ADAPTERS = {s: (lambda t, _s=s: fake(_s, t))
+                                for s in ("workday", "greenhouse", "ashby",
+                                          "lever")}
+        # Three runs so each error crosses ERRORS_BEFORE_ALERT, as it did live.
+        out = io.StringIO()
+        for _ in range(bh.ERRORS_BEFORE_ALERT):
+            sys.argv = ["board_health.py", "--notify", "--workers", "4"]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                bh.main()
+        cls.report = out.getvalue()
+
+    @classmethod
+    def tearDownClass(cls):
+        (cls.bh.jr.DB, cls.bh.jr.TARGETS, cls.bh.jr.ntfy_topic,
+         cls.bh.jr.notify, cls.bh.adapters.ADAPTERS) = cls._saved
+
+    def test_the_four_workday_tenants_are_in_the_refused_block(self):
+        block = self.report.split("REFUSING us")[1].split("!!")[0]
+        for name in ("RBC", "BMO", "TD Bank", "CIBC"):
+            self.assertIn(name, block, name)
+
+    def test_the_regression_no_workday_tenant_is_told_to_be_pruned(self):
+        """The one that matters. On 2026-11-18 RBC, BMO, TD Bank and CIBC were
+        each printed under "the token is probably gone, prune them" while
+        holding last_count=300."""
+        gone = self.report.split("the token is gone")[1].split("!!")[0]
+        for name in ("RBC", "BMO", "TD Bank", "CIBC"):
+            self.assertNotIn(name, gone, f"{name} must never be a prune target")
+
+    def test_the_two_real_dead_tokens_are_in_the_gone_block(self):
+        gone = self.report.split("the token is gone")[1].split("!!")[0]
+        self.assertIn("greenhouse/mindbody", gone)
+        self.assertIn("ashby/maple", gone)
+
+    def test_the_timeout_is_neither_gone_nor_refused(self):
+        unclear = self.report.split("unclear reason")[1]
+        self.assertIn("lever/flaky", unclear)
+        gone = self.report.split("the token is gone")[1].split("!!")[0]
+        self.assertNotIn("lever/flaky", gone)
+
+    def test_the_platform_breakdown_names_the_single_cause(self):
+        """The line that would have made 2026-11-18 obvious at a glance: the
+        roster was capped at 12 of 31 and never said they were one platform."""
+        self.assertIn("workday x4", self.report)
+
+    def test_the_push_counts_the_buckets_separately(self):
+        title = self.pushed[-1]
+        self.assertIn("2 tokens gone", title)
+        self.assertIn("4 boards refusing us", title)
+        self.assertIn("1 failing, cause unclear", title)
+
+    def test_the_push_does_not_lump_them_into_one_number(self):
+        self.assertNotIn("7 failing to fetch", self.pushed[-1])
+
+    def test_the_healthy_board_is_not_mentioned_at_all(self):
+        self.assertNotIn("greenhouse/healthy", self.report)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
