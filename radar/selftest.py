@@ -253,14 +253,27 @@ def _rule_guards():
 
 @check(1, "logrotate config is valid")
 def _logrotate():
+    conf = os.path.join(HERE, "logrotate.conf")
     state = "/tmp/.selftest-lr.state"
-    rc, out = sh("/usr/sbin/logrotate", "--debug", "--state", state,
-                 os.path.join(HERE, "logrotate.conf"))
+    rc, out = sh("/usr/sbin/logrotate", "--debug", "--state", state, conf)
     errs = [l for l in out.splitlines() if l.startswith("error:")]
     for p in (state,):
         if os.path.exists(p):
             os.remove(p)
-    return not errs, "no errors" if not errs else "; ".join(errs)
+    if errs:
+        return False, "; ".join(errs)
+    # Valid syntax is not the same as valid HERE. logrotate takes absolute
+    # paths and has no variables, so the committed file names one machine's
+    # directory; in any other clone the globs match nothing and logrotate
+    # exits 0 having rotated nothing. That is a silent failure of exactly the
+    # kind the rotation exists to prevent, and it passes a syntax check, so
+    # assert the stanzas name THIS checkout.
+    stanzas = re.findall(r"^(/\S+)\s*\{", open(conf).read(), re.M)
+    wrong = [p for p in stanzas if os.path.dirname(p) != HERE]
+    if wrong:
+        return False, (f"{len(wrong)} stanza(s) point elsewhere "
+                       f"({os.path.dirname(wrong[0])}) - run ./mklogrotate.sh")
+    return True, f"no errors, {len(stanzas)} stanzas rotate this checkout"
 
 
 @check(1, "unit tests for the pure functions")
@@ -316,9 +329,18 @@ def _interface():
 
     WATCHED = {"job_radar": job_radar, "fetchcore": fetchcore,
                "adapters": adapters, "logq": logq}
+    # The tailor tool is a separate checkout that reads job_radar, so its two
+    # entry points are scanned by the same boundary rule. It used to be named
+    # by absolute path, which meant this check silently scanned nothing on any
+    # machine but the author's. Derived from HERE instead, and overridable, so
+    # a clone that has the sibling gets the check and one that does not simply
+    # scans fewer files - the loop below already skips a path that is absent.
+    tailor = os.environ.get(
+        "RADAR_TAILOR_DIR",
+        os.path.normpath(os.path.join(HERE, "..", "..", "tailor")))
     files = sorted(glob.glob(os.path.join(HERE, "*.py")) +
-                   ["/home/harman/devops/tailor/gaps.py",
-                    "/home/harman/devops/tailor/tailor.py"])
+                   [os.path.join(tailor, "gaps.py"),
+                    os.path.join(tailor, "tailor.py")])
     # job_radar and fetchcore define their own surfaces, and this checker has
     # to read __all__ and _MODULES to do the checking, so all three would flag
     # themselves.
