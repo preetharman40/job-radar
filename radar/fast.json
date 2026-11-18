@@ -128,7 +128,6 @@
     "matchgroup",
     "pointclickcare",
     "smiledigitalhealth",
-    "sophos",
     "telesat",
     "waabi"
   ],
@@ -154,6 +153,7 @@
     "render",
     "resend",
     "sentry",
+    "sophos",
     "sovra",
     "supabase",
     "telus-digital",
