@@ -88,7 +88,9 @@
     "zscaler"
   ],
   "greenhouse": [
+    "appnovation",
     "aylo",
+    "beyondtrust",
     "braze",
     "capco",
     "catonetworks",
@@ -99,40 +101,63 @@
     "contactmonkey",
     "dropbox",
     "elastic",
+    "fivetran",
     "geotab",
     "gitlab",
     "globalrelay",
+    "greenhouse",
+    "instacart",
+    "jfrog",
+    "kaseya",
     "later",
+    "mercury",
     "okta",
+    "pagerduty",
     "stackadapt",
+    "stay22",
+    "stripe",
     "tailscale",
     "tenstorrent",
     "trolley",
     "workleap"
   ],
   "lever": [
+    "crypto",
+    "eqbank",
+    "magnetforensics",
+    "matchgroup",
     "pointclickcare",
     "smiledigitalhealth",
-    "telesat"
+    "sophos",
+    "telesat",
+    "waabi"
   ],
   "ashby": [
     "1password",
     "airbyte",
     "benevity",
+    "camunda",
     "cerebras",
     "clickhouse",
+    "coder",
     "cohere",
+    "docker",
     "elevenlabs",
     "facilityos",
     "homebase",
-    "influxdata",
+    "jobber",
+    "klue",
+    "lightspeedhq",
     "maintainx",
     "people-culture-talent",
     "reflow",
     "render",
     "resend",
+    "sentry",
+    "sovra",
     "supabase",
-    "telus-digital"
+    "telus-digital",
+    "wealthsimple"
   ],
   "recruitee": [],
   "rippling": [
@@ -142,10 +167,12 @@
   ],
   "workable": [
     "irth-solutions",
+    "mlabs",
     "swtch-energy"
   ],
   "smartrecruiters": [
     "AccorHotel",
+    "AristaNetworks",
     "EgisGroup",
     "GDMSI",
     "Medfar",
@@ -156,202 +183,19 @@
   "breezy": [
     "auctria"
   ],
-  "workday": [
-    {
-      "name": "RBC",
-      "tenant": "rbc",
-      "cluster": "wd3",
-      "site": "RBCGLOBAL1",
-      "country_facet": "Country"
-    },
-    {
-      "name": "BMO",
-      "tenant": "bmo",
-      "cluster": "wd3",
-      "site": "External",
-      "country_facet": "Country"
-    },
-    {
-      "name": "TD Bank",
-      "tenant": "td",
-      "cluster": "wd3",
-      "site": "TD_Bank_Careers",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "CIBC",
-      "tenant": "cibc",
-      "cluster": "wd3",
-      "site": "search",
-      "country_facet": "Country",
-      "max_pages": 15
-    },
-    {
-      "name": "Sun Life",
-      "tenant": "sunlife",
-      "cluster": "wd3",
-      "site": "Experienced-Jobs",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Manulife",
-      "tenant": "manulife",
-      "cluster": "wd3",
-      "site": "MFCJH_Jobs",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Thomson Reuters",
-      "tenant": "thomsonreuters",
-      "cluster": "wd5",
-      "site": "External_Career_Site",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Canadian Tire",
-      "tenant": "canadiantirecorporation",
-      "cluster": "wd3",
-      "site": "Enterprise_External_Careers_Site",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "Suncor",
-      "tenant": "suncor",
-      "cluster": "wd1",
-      "site": "Suncor_External",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "UBC",
-      "tenant": "ubc",
-      "cluster": "wd10",
-      "site": "ubcstaffjobs",
-      "country_facet": null
-    },
-    {
-      "name": "Desjardins",
-      "tenant": "desjardins",
-      "cluster": "wd10",
-      "site": "Desjardins"
-    },
-    {
-      "name": "Interac",
-      "tenant": "interac",
-      "cluster": "wd3",
-      "site": "Interac",
-      "country_facet": null
-    },
-    {
-      "name": "ENMAX",
-      "tenant": "enmax",
-      "cluster": "wd3",
-      "site": "ENMAXCareers",
-      "country_facet": null
-    },
-    {
-      "name": "Ledcor",
-      "tenant": "ledcor",
-      "cluster": "wd3",
-      "site": "Ledcor_External",
-      "country_facet": null
-    },
-    {
-      "name": "TC Energy",
-      "tenant": "tcenergy",
-      "cluster": "wd3",
-      "site": "CAREER_SITE_TC",
-      "country_facet": "Country"
-    },
-    {
-      "name": "TMX Group",
-      "tenant": "tmx",
-      "cluster": "wd3",
-      "site": "TMX_Careers"
-    },
-    {
-      "name": "PwC Canada",
-      "tenant": "pwc",
-      "cluster": "wd3",
-      "site": "Global_Experienced_Careers",
-      "max_pages": 2
-    },
-    {
-      "name": "Autodesk",
-      "tenant": "autodesk",
-      "cluster": "wd1",
-      "site": "Ext"
-    },
-    {
-      "name": "Broadridge",
-      "tenant": "broadridge",
-      "cluster": "wd5",
-      "site": "Careers"
-    },
-    {
-      "name": "BDO Canada",
-      "tenant": "bdo",
-      "cluster": "wd3",
-      "site": "BDO"
-    },
-    {
-      "name": "Nasdaq",
-      "tenant": "nasdaq",
-      "cluster": "wd1",
-      "site": "Global_External_Site"
-    },
-    {
-      "name": "Onepoint",
-      "tenant": "onepoint",
-      "cluster": "wd3",
-      "site": "WepointCA"
-    },
-    {
-      "name": "Proofpoint",
-      "tenant": "proofpoint",
-      "cluster": "wd5",
-      "site": "ProofpointCareers"
-    },
-    {
-      "name": "TD SYNNEX",
-      "tenant": "synnex",
-      "cluster": "wd5",
-      "site": "hyvecareers"
-    },
-    {
-      "name": "Accenture",
-      "tenant": "accenture",
-      "cluster": "wd103",
-      "site": "AccentureCareers"
-    },
-    {
-      "name": "SOTI",
-      "tenant": "soti",
-      "cluster": "wd3",
-      "site": "Careers"
-    },
-    {
-      "name": "CI Financial",
-      "tenant": "ci",
-      "cluster": "wd3",
-      "site": "CI_FINANCIAL_EXTERNAL_CAREER-SITE"
-    },
-    {
-      "name": "Motorola Solutions",
-      "tenant": "motorolasolutions",
-      "cluster": "wd5",
-      "site": "Careers"
-    },
-    {
-      "name": "State Street",
-      "tenant": "statestreet",
-      "cluster": "wd1",
-      "site": "Global"
-    }
-  ],
+  "workday": [],
   "phenom": [
     {
       "name": "Bell",
       "base": "https://jobs.bell.ca/ca/en"
+    },
+    {
+      "name": "Air Canada",
+      "base": "https://careers.aircanada.com/ca/en"
+    },
+    {
+      "name": "Just Eat Takeaway / SkipTheDishes",
+      "base": "https://careers.justeattakeaway.com/global/en"
     }
   ],
   "successfactors": [

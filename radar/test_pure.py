@@ -1115,16 +1115,30 @@ class TestFastLaneRanking(unittest.TestCase):
         self.assertEqual(ranked[0][6], "big")
 
     def test_never_fast_platforms_cannot_be_ranked_in(self):
-        """jobbank honours a Crawl-delay and insightglobal is Cloudflare-
-        fronted; both are 30-minute-lane only however well they produce."""
+        """jobbank honours a Crawl-delay, insightglobal is Cloudflare-fronted,
+        and workday throttled us to 62,093 429s a day on 2026-11-16. All
+        three are 30-minute-lane only however well they produce - and they
+        produce well, which is why `hist` here gives them the best records in
+        the set and the assertion is still that they stay out."""
         mf = self._mf()
         full = {"jobbank": [{"name": "jb"}], "insightglobal": [{"name": "ig"}],
+                "workday": [{"name": "wd", "tenant": "t", "cluster": "wd3",
+                             "site": "s"}],
                 "greenhouse": ["ok"]}
-        hist = {"jb": (9, 9), "ig": (9, 9), "ok": (1, 1)}
+        hist = {"jb": (9, 9), "ig": (9, 9), "wd": (9, 9), "ok": (1, 1)}
         fast, _r = mf.rank(full, hist, {}, set(), target=10)
         self.assertEqual(fast["jobbank"], [])
         self.assertEqual(fast["insightglobal"], [])
+        self.assertEqual(fast["workday"], [])
         self.assertEqual(fast["greenhouse"], ["ok"])
+
+    def test_the_never_fast_list_still_holds_its_three(self):
+        """A floor on the list itself. Dropping an entry here does not fail
+        anything until the next Sunday rebuild quietly puts 377 Workday tasks
+        back on a lane that fires every five minutes."""
+        mf = self._mf()
+        for platform in ("jobbank", "insightglobal", "workday"):
+            self.assertIn(platform, mf.NEVER_FAST)
 
     def test_feed_boards_are_excluded_by_shape(self):
         """A successfactors "feed": true target downloads the whole board -
