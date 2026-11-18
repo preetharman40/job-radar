@@ -5,7 +5,7 @@ ATS APIs directly — the same JSON endpoints a careers page calls in your brows
 — so a requisition surfaces **minutes after a recruiter clicks Publish**, hours
 to weeks before it reaches LinkedIn, Indeed or Google Jobs.
 
-**573 boards · 22 ATS adapters · ~59,180 postings scanned in ~245 seconds.**
+**578 boards · 22 ATS adapters · ~56,500 postings scanned in ~245 seconds.**
 
 Design notes, per-platform quirks, and the things that turned out not to work:
 **[ARCHITECTURE.md](ARCHITECTURE.md)**.
@@ -23,7 +23,7 @@ Design notes, per-platform quirks, and the things that turned out not to work:
 | Duplicates | same req posted by 4 recruiters | one row per req |
 | Blocking | scraping gets your account limited | these are public JSON endpoints |
 
-The trade-off is coverage: this is an **allowlist, not a crawl**. It sees the 573
+The trade-off is coverage: this is an **allowlist, not a crawl**. It sees the 578
 boards it has been told about and nothing else. Growing that list is covered in
 [§8](#8-growing-coverage).
 
@@ -69,7 +69,7 @@ python3 serve.py          # http://localhost:8737
 Two passes. The first is cheap and wide, the second is expensive and narrow.
 
 ```
-  573 boards × 22 adapters          ~1,353 parallel fetches
+  578 boards × 22 adapters          ~1,370 parallel fetches
             │
             ▼
   PASS 1   listing data only        ~59,000 postings, titles + locations
@@ -157,13 +157,13 @@ Tune the thresholds for your own search:
 
 ## 3. The two lanes
 
-Polling all 573 boards every five minutes would be abusive and slow. Polling
+Polling all 578 boards every five minutes would be abusive and slow. Polling
 only the productive ones is neither.
 
 | Lane | Boards | Cadence | Runtime |
 |---|---|---|---|
 | `fast.sh` | **100** — ranked on 30 days of evidence | every 5 min | ~114 s |
-| `daily.sh` | **all 573** | every 30 min | ~245 s |
+| `daily.sh` | **all 578** | every 30 min | ~245 s |
 
 They share `seen.sqlite3` and claim postings atomically, so nothing is reported
 twice. Regenerate the fast lane after any full sweep:
@@ -403,7 +403,7 @@ Logs: `radar.log`, `fast.log`, `verify.log`, `web.log`, `health.log`, `rate.log`
 
 ## 11. What this tool cannot do
 
-- **See boards nobody named.** It is an allowlist. 573 boards is roughly 2% of
+- **See boards nobody named.** It is an allowlist. 578 boards is roughly 2% of
   the ~31,000 companies on these platforms.
 - **Read sites behind a bot manager.** Njoyn sits behind Radware Bot Manager;
   getting past it would mean fingerprint spoofing. Out of scope by choice.
@@ -426,7 +426,7 @@ Logs: `radar.log`, `fast.log`, `verify.log`, `web.log`, `health.log`, `rate.log`
 ├── backups/                   30 daily snapshots    ← gitignored
 └── radar/
     ├── job_radar.py           the engine: 22 adapters, filters, scoring, output
-    ├── targets.json           573 boards + 85 vendor tags
+    ├── targets.json           578 boards + 85 vendor tags
     ├── fast.json              the 100 ranked boards     (make_fast.py writes it)
     ├── seen.sqlite3           memory                ← gitignored
     ├── .ntfy_topic            push topic            ← gitignored (it is a secret)
