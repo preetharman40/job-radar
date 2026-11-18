@@ -132,7 +132,28 @@ fi
 [ ${#problems[@]} -eq 0 ] && exit 0
 
 # --- alert, rate-limited ---------------------------------------------------
-key=$(printf '%s\n' "${problems[@]}" | md5sum | cut -c1-8)
+# The key identifies the PROBLEM, not the wording, so every number is replaced
+# by N before hashing.
+#
+# Until 2026-11-18 the raw text was hashed. That worked only because every
+# problem string here was stable prose - "cron.service is NOT active", and a
+# crontab count that does not drift. Check 5 broke the assumption: its message
+# carries live counters, so on the morning it first fired in anger the counts
+# moved between runs, the hash moved with them, and REALERT_HOURS suppressed
+# nothing:
+#
+#   07:17  "462 429s in one daily run ... 462 in the daily lane today"  pushed
+#   07:33  (identical)                                                  held
+#   07:48  "488 429s in one daily run ... 950 in the daily lane today"  pushed
+#
+# Three pushes for one unchanged condition. A channel that cries every 15
+# minutes about something you already know stops being read, which costs the
+# next real alert - the exact failure the TITLE comment above guards against.
+#
+# Stripping digits also collapses the date, so a persistent problem re-alerts
+# on the 6-hour clock rather than once per calendar day. That is the intent:
+# the clock is the rate limit, and the date is just more volatile text.
+key=$(printf '%s\n' "${problems[@]}" | sed 's/[0-9][0-9]*/N/g' | md5sum | cut -c1-8)
 now=$(date +%s)
 last=0
 [ -r "$STATE" ] && last=$(grep "^$key " "$STATE" 2>/dev/null | awk '{print $2}' || echo 0)
@@ -151,7 +172,12 @@ if ./notify_send.py --title "$TITLE" \
   # next six hours of retries - so an ntfy outage during an incident hid the
   # incident for the rest of the morning. notify_send queues an undeliverable
   # alert, and leaving the stamp unwritten means this also keeps re-checking.
-  grep -v "^$key " "$STATE" 2>/dev/null > "$STATE.tmp" || true
+  # Drop this key's old line, and any entry already past the realert window:
+  # one of those can never suppress anything again, so keeping it only grows
+  # the file. An entry from 2026-11-02 was still in here on the 18th.
+  cutoff=$((now - REALERT_HOURS * 3600))
+  awk -v k="$key" -v c="$cutoff" '$1 != k && $2+0 > c' "$STATE" \
+      2>/dev/null > "$STATE.tmp" || true
   echo "$key $now" >> "$STATE.tmp"
   mv "$STATE.tmp" "$STATE"
 else

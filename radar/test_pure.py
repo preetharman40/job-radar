@@ -3747,5 +3747,119 @@ class TestWorkdayPauseIsWiredUp(unittest.TestCase):
         self.assertIn("MAX_PAUSE_DAYS", src)
 
 
+class TestWatchdogAlertKey(unittest.TestCase):
+    """One unchanged problem must produce one alert per REALERT_HOURS.
+
+    The watchdog suppresses a repeat by hashing its problem list. That held
+    only while every problem was stable prose; check 5's message carries live
+    counters, and on 2026-11-18 they moved between runs:
+
+      07:17  "462 429s in one daily run ... 462 in the daily lane today"  push
+      07:33  (identical text)                                             held
+      07:48  "488 429s in one daily run ... 950 in the daily lane today"  push
+
+    Three pushes for one condition nobody had fixed. A channel that cries
+    every 15 minutes about something already known stops being read, and the
+    cost lands on the NEXT real alert.
+
+    These tests run the script's own normalisation rather than a copy of it,
+    so the two cannot drift: whatever the script does, the property asserted
+    is that these messages collapse and unrelated ones do not.
+    """
+
+    # The two messages that were actually pushed, verbatim from journalctl.
+    M1 = ("Radar rate-limited: 462 429s in one daily run on 2026-11-18, 462 "
+          "in the daily lane today. Worst board: workday/Accenture. "
+          "Lower WD_TENANT_BURST in adapters/workday.py.")
+    M2 = ("Radar rate-limited: 488 429s in one daily run on 2026-11-18, 950 "
+          "in the daily lane today. Worst board: workday/Accenture. "
+          "Lower WD_TENANT_BURST in adapters/workday.py.")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "watchdog.sh")) as fh:
+            cls.src = fh.read()
+        m = re.search(r"^key=\$\(printf '%s\\n' \"\$\{problems\[@\]\}\" \| (.*?) \| md5sum",
+                      cls.src, re.M)
+        assert m, "could not find the key= line in watchdog.sh"
+        cls.normaliser = m.group(1)
+
+    def key(self, *problems):
+        """Derive an alert key exactly as watchdog.sh does."""
+        return subprocess.run(
+            ["bash", "-c",
+             f'printf "%s\\n" "$@" | {self.normaliser} | md5sum | cut -c1-8',
+             "bash", *problems],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_the_regression_two_counts_of_one_problem_share_a_key(self):
+        self.assertEqual(self.key(self.M1), self.key(self.M2))
+
+    def test_the_old_behaviour_really_was_broken(self):
+        """Documents the defect: the raw text gave two different keys, so the
+        6-hour window never applied. Without this the fix above looks like
+        tidying rather than a fix."""
+        raw = lambda m: subprocess.run(
+            ["bash", "-c", 'printf "%s\n" "$1" | md5sum | cut -c1-8', "bash", m],
+            check=True, capture_output=True, text=True).stdout.strip()
+        self.assertNotEqual(raw(self.M1), raw(self.M2))
+
+    def test_the_same_message_is_still_stable(self):
+        self.assertEqual(self.key(self.M1), self.key(self.M1))
+
+    def test_unrelated_problems_keep_separate_keys(self):
+        """Over-collapsing would be the opposite failure: a dead cron daemon
+        silenced because a throttle alerted an hour earlier."""
+        keys = {self.key(m) for m in (
+            "cron.service is NOT active",
+            "crontab has 3 radar jobs, expected 10 - was it overwritten?",
+            "last full sweep was 15h ago (limit 14h at this hour)",
+            "fast lane shortlist has collapsed",
+            self.M1)}
+        self.assertEqual(len(keys), 5, "distinct problems must not collapse")
+
+    def test_a_different_lane_is_a_different_problem(self):
+        a = self.key("Radar rate-limited: 9 429s in one daily run")
+        b = self.key("Radar rate-limited: 9 429s in one fast run")
+        self.assertNotEqual(a, b)
+
+    def test_two_problems_at_once_differ_from_either_alone(self):
+        both = self.key("cron.service is NOT active", self.M1)
+        self.assertNotIn(both, {self.key(self.M1),
+                                self.key("cron.service is NOT active")})
+
+    def test_the_state_file_is_pruned(self):
+        """An entry older than REALERT_HOURS can never suppress anything, so
+        keeping it only grows the file - one from 2026-11-02 was still there
+        on the 18th."""
+        self.assertIn("cutoff=$((now - REALERT_HOURS * 3600))", self.src)
+        self.assertRegex(self.src, r'awk -v k="\$key" -v c="\$cutoff"')
+
+    def test_the_prune_keeps_live_entries_and_drops_dead_ones(self):
+        now = 1_000_000
+        cutoff = now - 6 * 3600
+        state = ("aaaaaaaa 1\n"                     # ancient
+                 f"bbbbbbbb {now - 60}\n"           # fresh, keep
+                 f"cccccccc {cutoff - 1}\n"         # just expired
+                 f"dddddddd {now - 120}\n")         # fresh, but IS the key
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "state")
+            with open(f, "w") as fh:
+                fh.write(state)
+            out = subprocess.run(
+                ["awk", "-v", "k=dddddddd", "-v", f"c={cutoff}",
+                 "$1 != k && $2+0 > c", f],
+                check=True, capture_output=True, text=True).stdout
+        self.assertIn("bbbbbbbb", out)
+        self.assertNotIn("aaaaaaaa", out)
+        self.assertNotIn("cccccccc", out)
+        self.assertNotIn("dddddddd", out)
+
+    def test_the_realert_window_is_still_hours_not_minutes(self):
+        m = re.search(r"REALERT_HOURS=(\d+)", self.src)
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(int(m.group(1)), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
