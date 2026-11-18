@@ -93,6 +93,7 @@
     "capco",
     "catonetworks",
     "censys",
+    "chainguard",
     "clutch",
     "coconutsoftware",
     "contactmonkey",
@@ -104,7 +105,6 @@
     "later",
     "okta",
     "stackadapt",
-    "stay22",
     "tailscale",
     "tenstorrent",
     "trolley",
@@ -120,7 +120,7 @@
     "airbyte",
     "benevity",
     "cerebras",
-    "coder",
+    "clickhouse",
     "cohere",
     "elevenlabs",
     "facilityos",
@@ -137,6 +137,7 @@
   "recruitee": [],
   "rippling": [
     "nesto",
+    "pythian",
     "rentsync_careers"
   ],
   "workable": [
@@ -145,7 +146,6 @@
   ],
   "smartrecruiters": [
     "AccorHotel",
-    "AristaNetworks",
     "EgisGroup",
     "GDMSI",
     "Medfar",
@@ -208,13 +208,6 @@
       "country_facet": "Location_Country"
     },
     {
-      "name": "Enbridge",
-      "tenant": "enbridge",
-      "cluster": "wd3",
-      "site": "enbridge_careers",
-      "country_facet": "locationCountry"
-    },
-    {
       "name": "Canadian Tire",
       "tenant": "canadiantirecorporation",
       "cluster": "wd3",
@@ -249,10 +242,10 @@
       "country_facet": null
     },
     {
-      "name": "Workday",
-      "tenant": "workday",
-      "cluster": "wd5",
-      "site": "Workday",
+      "name": "ENMAX",
+      "tenant": "enmax",
+      "cluster": "wd3",
+      "site": "ENMAXCareers",
       "country_facet": null
     },
     {
@@ -357,8 +350,8 @@
   ],
   "phenom": [
     {
-      "name": "Just Eat Takeaway / SkipTheDishes",
-      "base": "https://careers.justeattakeaway.com/global/en"
+      "name": "Bell",
+      "base": "https://jobs.bell.ca/ca/en"
     }
   ],
   "successfactors": [
@@ -373,6 +366,10 @@
     {
       "name": "Canada Life",
       "base": "https://jobs.canadalife.com"
+    },
+    {
+      "name": "Purolator",
+      "base": "https://careers.purolator.com"
     },
     {
       "name": "University of Toronto",
@@ -472,5 +469,6 @@
       "board": "https://recruiting.ultipro.ca/HAV5100HBANK/JobBoard/cac8df59-088b-4449-aa9d-7a419f8521f1"
     }
   ],
+  "jobbank": [],
   "insightglobal": []
 }

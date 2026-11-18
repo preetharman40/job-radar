@@ -179,6 +179,7 @@
     "rise8",
     "ritual",
     "robinhood",
+    "samsara",
     "shakepay",
     "sidlee",
     "smartbear",
@@ -250,6 +251,7 @@
     "linkedin",
     "lucidworks",
     "magnetforensics",
+    "matchgroup",
     "metabase",
     "modeln",
     "neon",
@@ -372,6 +374,7 @@
     "sentry",
     "slant",
     "solace",
+    "sovra",
     "supabase",
     "sweatpals",
     "synthetic",
@@ -743,6 +746,12 @@
       "tenant": "statestreet",
       "cluster": "wd1",
       "site": "Global"
+    },
+    {
+      "name": "Jonas Software Canada",
+      "tenant": "talentmanagementsolution",
+      "cluster": "wd3",
+      "site": "JonasSoftwareCanada"
     }
   ],
   "phenom": [
