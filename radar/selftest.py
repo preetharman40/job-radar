@@ -571,6 +571,42 @@ def _boards():
     return not problems, f"targets {nt}, fast {nf}" if not problems else "; ".join(problems)
 
 
+@check(3, "any platform pause is well-formed and time-boxed")
+def _pause():
+    """A pause is a deliberate suppression, so it is reported, not failed on.
+
+    Two things DO fail, because both defeat the point of the mechanism:
+
+      * a malformed `_paused` entry, which fails toward polling - so the
+        platform is NOT paused while the config says it is, and the only way
+        to find out is to read a sweep footer.
+      * a pause more than MAX_PAUSE_DAYS out. The design rests on expiring by
+        itself so a forgotten pause heals; a pause set years ahead is a
+        deletion wearing the costume of a pause, and 50 boards vanish with
+        nothing ever going red.
+    """
+    MAX_PAUSE_DAYS = 14
+    import datetime as _dt
+    sys.path.insert(0, HERE)
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    live, problems = jr.paused_sources(t)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    for src, until in sorted(live.items()):
+        when = _dt.datetime.fromisoformat(until.replace("Z", "+00:00"))
+        days = (when - now).total_seconds() / 86400.0
+        if days > MAX_PAUSE_DAYS:
+            problems.append(f"{src} paused {days:.0f} days out, over the "
+                            f"{MAX_PAUSE_DAYS}-day ceiling")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not live:
+        return True, "nothing paused"
+    return True, "; ".join(
+        f"{src} paused until {u} ({len(t.get(src, []))} boards)"
+        for src, u in sorted(live.items()))[:140]
+
+
 # ------------------------------------------------------------------ 4 SMOKE --
 
 @check(4, "every entry point responds to --help")

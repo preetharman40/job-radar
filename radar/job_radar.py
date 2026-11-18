@@ -78,7 +78,7 @@ __all__ = [
     "tracker_row_active", "find_tracker_dupe",
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
-    "atomic_write",
+    "atomic_write", "PAUSE_KEY", "paused_sources",
     "notify", "ntfy_topic",
 ]
 
@@ -888,6 +888,69 @@ class FileLock:
         self.fh.close()
 
 
+# A pause is a DEADLINE, not a flag, and that is the whole design.
+#
+# Workday's Cloudflare started refusing this IP on 2026-11-15. By the 18th the
+# fast lane had been taken off Workday entirely - 0 of 7 runs saw a 429 - and
+# the 30-minute lane was still sending about 12,000 requests a day that came
+# back 429 every single time, roughly 80 minutes of wall-clock per day spent
+# being refused, on traffic that is also the one thing that plausibly keeps a
+# reputation-based block alive.
+#
+# The obvious fix is to delete the platform from targets.json and put it back
+# later. The reason not to is that "later" is a person remembering, and a
+# radar silently missing 50 boards looks exactly like a radar that is fine.
+# This expires on its own: once the timestamp passes, nothing has to be done
+# and nothing can be forgotten. Until then every layer that can speak says so
+# - the sweep footer, board_health, morning_check and selftest - because a
+# suppression nobody can see is indistinguishable from a bug.
+PAUSE_KEY = "_paused"
+
+
+def paused_sources(tg, now=None):
+    """-> ({platform: expiry_iso} still in force, [complaint, ...])
+
+    `tg[PAUSE_KEY]` maps a platform name to an ISO-8601 UTC instant. The
+    platform is skipped until that instant, and polled normally after it.
+
+    A malformed or missing timestamp fails toward POLLING, loudly. The other
+    direction - treating an unparseable entry as paused - would let one typo
+    blind 50 boards for as long as nobody noticed, which is the failure this
+    whole mechanism exists to avoid. A complaint is returned rather than
+    raised so one bad entry cannot stop a sweep.
+    """
+    raw = tg.get(PAUSE_KEY) or {}
+    now = now or datetime.now(timezone.utc)
+    live, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{PAUSE_KEY} must be an object of platform -> expiry, "
+                    f"got {type(raw).__name__} - ignoring it, nothing paused"]
+    for src, until in sorted(raw.items()):
+        # targets.json documents itself with underscore-prefixed keys
+        # throughout - _comment, _workday_note, _sf_note. The same convention
+        # holds inside this block, so _note is prose and not a platform. Left
+        # unhandled it was reported as an unreadable expiry on every run,
+        # which is a false alarm in the one register that must stay credible.
+        if src.startswith("_"):
+            continue
+        if not isinstance(until, str):
+            problems.append(f"{src}: expiry must be an ISO timestamp string, "
+                            f"got {type(until).__name__} - NOT paused")
+            continue
+        try:
+            when = datetime.fromisoformat(until.replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"{src}: cannot read expiry {until!r} - NOT paused")
+            continue
+        if when.tzinfo is None:
+            problems.append(f"{src}: expiry {until!r} has no timezone - "
+                            f"NOT paused, add Z or an offset")
+            continue
+        if when > now:
+            live[src] = until
+    return live, problems
+
+
 def db_write(conn, fn, tries=4, budget=75.0, label="write"):
     """Run a write transaction against seen.sqlite3, retrying a lock.
 
@@ -1480,7 +1543,14 @@ def main():
     # terms, and whether a platform needs the fan-out at all, is the adapter's
     # own business: adapters.expand() asks it.
     tasks = []
+    paused, pause_problems = paused_sources(tg)
+    pause_skipped = {}
     for src, fn in ADAPTERS.items():
+        if src in paused:
+            # Counted, not silently dropped: the footer prints how many boards
+            # this cost so the number is never a mystery.
+            pause_skipped[src] = len(tg.get(src, []))
+            continue
         for tok in tg.get(src, []):
             for task in adapters.expand(src, tok):
                 tasks.append((src, task, fn))
@@ -1832,6 +1902,13 @@ def main():
 
     if not show:
         L.append("_Nothing new. Try `--all`, or lower `--min-score`._")
+    if pause_skipped:
+        L += ["---", "**Platforms paused — these boards were NOT polled:**"] + \
+             [f"- {src}: {pause_skipped[src]} boards, until {paused[src]}"
+              for src in sorted(pause_skipped)]
+    if pause_problems:
+        L += ["---", "**`_paused` is malformed — the platforms below are being "
+                     "polled normally:**"] + [f"- ⚠️ {p}" for p in pause_problems]
     if errors:
         L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
              [f"- {e}" for e in errors]

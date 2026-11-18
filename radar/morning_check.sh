@@ -56,6 +56,28 @@ echo "---- 7. are the boards answering, or refusing us? ----"
 # affected boards - which is what you need to act - and flips the verdict.
 ./ratecheck.py --days 2 || bad=1
 echo
+echo "---- 7b. platforms deliberately paused ----"
+# A pause is the one suppression that looks exactly like breakage from the
+# outside: boards stop being polled and nothing errors. It expires on its own,
+# so it cannot be forgotten forever - but it still gets said out loud here
+# every morning while it is in force. Informational: a pause you chose is not
+# a fault, so it never sets `bad`.
+python3 - <<'EOJ'
+import json, sys
+sys.path.insert(0, ".")
+import job_radar as jr
+tg = json.load(open(jr.TARGETS))
+live, problems = jr.paused_sources(tg)
+for p in problems:
+    print(f"  !! _paused is malformed - {p}")
+if not live and not problems:
+    print("  none - every platform is being polled")
+for src in sorted(live):
+    n = len(tg.get(src, []))
+    print(f"  {src} PAUSED until {live[src]} - {n} boards not polled "
+          f"(resumes by itself, no action needed)")
+EOJ
+echo
 echo "---- 8. boards the mail lane added itself ----"
 # The 19:52 inbox lane resolves employers from the mail to their own ATS board
 # and appends them to targets.json with no human in the loop. Before this

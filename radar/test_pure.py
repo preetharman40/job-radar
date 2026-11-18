@@ -3583,5 +3583,169 @@ class TestBoardHealthReportSeparatesRemedies(unittest.TestCase):
         self.assertNotIn("greenhouse/healthy", self.report)
 
 
+class TestPausedSources(unittest.TestCase):
+    """A platform pause is a deadline, and the direction it fails matters.
+
+    Workday was paused on 2026-11-18 after Cloudflare refused every request
+    since the 15th: the fast lane had already been removed (0 429s across 7
+    runs) while the 30-minute lane still sent ~12,000 requests a day that all
+    came back 429.
+
+    Deleting the platform and putting it back later was the alternative, and
+    "later" is a person remembering. A radar quietly missing 50 boards looks
+    exactly like a radar that is fine.
+    """
+
+    def at(self, iso):
+        return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+    def test_a_future_expiry_is_in_force(self):
+        live, probs = jr.paused_sources(
+            {"_paused": {"workday": "2026-11-20T13:30:00Z"}},
+            self.at("2026-11-18T13:37:00Z"))
+        self.assertEqual(live, {"workday": "2026-11-20T13:30:00Z"})
+        self.assertEqual(probs, [])
+
+    def test_the_whole_design_a_past_expiry_resumes_by_itself(self):
+        """Nothing has to be run, edited or remembered for polling to come
+        back. This is the single property the mechanism exists for."""
+        live, probs = jr.paused_sources(
+            {"_paused": {"workday": "2026-11-20T13:30:00Z"}},
+            self.at("2026-11-20T13:31:00Z"))
+        self.assertEqual(live, {})
+        self.assertEqual(probs, [])
+
+    def test_the_boundary_is_not_off_by_one_run(self):
+        """One minute before, paused; one minute after, polled."""
+        cfg = {"_paused": {"workday": "2026-11-20T13:30:00Z"}}
+        self.assertIn("workday", jr.paused_sources(
+            cfg, self.at("2026-11-20T13:29:00Z"))[0])
+        self.assertNotIn("workday", jr.paused_sources(
+            cfg, self.at("2026-11-20T13:30:01Z"))[0])
+
+    def test_no_pause_block_at_all_is_not_an_error(self):
+        self.assertEqual(jr.paused_sources({}), ({}, []))
+        self.assertEqual(jr.paused_sources({"_paused": {}}), ({}, []))
+
+    def test_underscore_keys_are_prose_not_platforms(self):
+        """targets.json documents itself with _comment, _sf_note and friends
+        throughout, and the convention holds inside this block. The first
+        version read _note as a platform and complained on every single run -
+        a false alarm in the one register that has to stay credible."""
+        live, probs = jr.paused_sources(
+            {"_paused": {"_note": "why this is here",
+                         "workday": "2099-01-01T00:00:00Z"}})
+        self.assertEqual(list(live), ["workday"])
+        self.assertEqual(probs, [])
+
+    # --- which way it fails ------------------------------------------------
+    def test_an_unreadable_expiry_polls_rather_than_pauses(self):
+        """The load-bearing direction. Treating a typo as "paused" would blind
+        50 boards for as long as nobody noticed - exactly the outcome this
+        mechanism was built to prevent."""
+        for bad in ("soon", "", "2026-13-45T99:00:00Z", "tomorrow"):
+            live, probs = jr.paused_sources({"_paused": {"workday": bad}})
+            self.assertEqual(live, {}, f"{bad!r} must not pause anything")
+            self.assertTrue(probs, f"{bad!r} must complain")
+            self.assertIn("NOT paused", probs[0])
+
+    def test_a_naive_timestamp_polls_rather_than_pauses(self):
+        """No timezone means the instant is ambiguous by up to a day. Guessing
+        UTC would be a silent six-hour error on a 48h pause."""
+        live, probs = jr.paused_sources(
+            {"_paused": {"workday": "2099-01-01T00:00:00"}})
+        self.assertEqual(live, {})
+        self.assertIn("no timezone", probs[0])
+
+    def test_a_non_string_expiry_polls_rather_than_pauses(self):
+        live, probs = jr.paused_sources({"_paused": {"workday": 48}})
+        self.assertEqual(live, {})
+        self.assertIn("NOT paused", probs[0])
+
+    def test_a_list_instead_of_an_object_pauses_nothing(self):
+        """`"_paused": ["workday"]` is the natural wrong guess at the format,
+        and it must not read as a pause with no expiry at all."""
+        live, probs = jr.paused_sources({"_paused": ["workday"]})
+        self.assertEqual(live, {})
+        self.assertTrue(probs)
+
+    def test_one_bad_entry_does_not_hide_a_good_one(self):
+        live, probs = jr.paused_sources(
+            {"_paused": {"workday": "2099-01-01T00:00:00Z", "lever": "junk"}})
+        self.assertEqual(list(live), ["workday"])
+        self.assertEqual(len(probs), 1)
+
+    def test_it_is_exported(self):
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            declared = re.search(r"__all__ = \[(.*?)\n\]", fh.read(), re.S).group(1)
+        self.assertIn('"paused_sources"', declared)
+        self.assertIn('"PAUSE_KEY"', declared)
+
+
+class TestWorkdayPauseIsWiredUp(unittest.TestCase):
+    """The helper being correct is not the same as the lanes honouring it.
+
+    Each of these pins one call site, because a pause that only one lane
+    respects is worse than none: the sweep stops polling while board_health
+    keeps hammering the same host and walking its error counter toward an
+    alert about boards nobody is polling.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            cls.tg = json.load(fh)
+
+    def test_workday_is_paused_right_now(self):
+        """Remove this test when the pause is lifted - deliberately, so the
+        removal is a decision someone makes rather than a line that rots."""
+        live, probs = jr.paused_sources(self.tg)
+        self.assertEqual(probs, [])
+        self.assertIn("workday", live)
+
+    def test_the_pause_is_48h_not_indefinite(self):
+        live, _ = jr.paused_sources(self.tg)
+        when = datetime.fromisoformat(live["workday"].replace("Z", "+00:00"))
+        days = (when - datetime.now(timezone.utc)).total_seconds() / 86400.0
+        self.assertLess(days, 14, "a pause this long is a deletion in disguise")
+
+    def test_the_boards_are_still_in_targets(self):
+        """A pause must not be implemented by deleting the board list - the
+        50 tenants, their clusters and their sites are not re-derivable."""
+        self.assertGreaterEqual(len(self.tg["workday"]), 50)
+
+    def test_the_sweep_skips_a_paused_platform(self):
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            src = fh.read()
+        self.assertIn("paused, pause_problems = paused_sources(tg)", src)
+        self.assertRegex(src, r"if src in paused:\s*\n(\s*#.*\n)*\s*"
+                              r"pause_skipped\[src\] = len\(tg\.get\(src, \[\]\)\)")
+
+    def test_the_sweep_footer_announces_it(self):
+        """An unannounced suppression is indistinguishable from a bug."""
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            src = fh.read()
+        self.assertIn("Platforms paused", src)
+        self.assertIn("were NOT polled", src)
+
+    def test_board_health_skips_a_paused_platform(self):
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            src = fh.read()
+        self.assertIn("if src not in paused", src)
+        self.assertIn("PAUSED until", src)
+
+    def test_morning_check_reports_it(self):
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            src = fh.read()
+        self.assertIn("platforms deliberately paused", src)
+        self.assertIn("paused_sources", src)
+
+    def test_selftest_bounds_it(self):
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            src = fh.read()
+        self.assertIn("well-formed and time-boxed", src)
+        self.assertIn("MAX_PAUSE_DAYS", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

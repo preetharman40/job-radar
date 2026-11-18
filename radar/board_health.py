@@ -190,8 +190,20 @@ def main():
         return 0
 
     tg = json.load(open(jr.TARGETS))
+    # Honour a platform pause. Without this the health lane keeps probing a
+    # platform the sweep has stopped touching, which costs the traffic the
+    # pause exists to stop AND walks its error counter up toward an alert
+    # about a board nobody is polling. See paused_sources in job_radar.
+    paused, pause_problems = jr.paused_sources(tg)
+    for p in pause_problems:
+        print(f"  !! _paused is malformed - {p}")
     tasks = [(src, tok, fn) for src, fn in adapters.ADAPTERS.items()
+             if src not in paused
              for tok in tg.get(src, [])]
+    if paused:
+        for src in sorted(paused):
+            print(f"  -- {src} PAUSED until {paused[src]} - "
+                  f"{len(tg.get(src, []))} boards not sampled")
     with cf.ThreadPoolExecutor(a.workers) as ex:
         results = list(ex.map(sample, tasks))
 
