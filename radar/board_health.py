@@ -68,9 +68,14 @@ DICT_SRC = ("workday", "phenom", "successfactors", "oracle", "jobvite", "html")
 GONE_CODES = (404, 410)            # the token is dead - repoint or prune
 REFUSED_CODES = (403, 429, 503)    # the board is there and is refusing us
 
+# Cloudflare's own word for "I served a bot challenge", which it delivers with
+# status 429. fetchcore.req puts the header into the exception message, so the
+# distinction survives all the way to here.
+CHALLENGE_MARK = "cf-mitigated"
+
 
 def classify(err, code):
-    """-> "gone" | "refused" | "unclear" for one failed sample.
+    """-> "gone" | "challenged" | "refused" | "unclear" for one failed sample.
 
     Keyed on the status code, and NOT on last_count, deliberately. A healthy
     last_count is tempting as a "this worked yesterday, so it cannot be dead"
@@ -86,9 +91,21 @@ def classify(err, code):
 
     Anything with no status - a timeout, a DNS failure, a truncated body -
     is "unclear" and gets a message that says to look rather than to act.
+
+    "challenged" was split out of "refused" on 2026-11-21. Both are refusals
+    and neither is a dead token, but their remedies are opposites: a throttle
+    is answered by slowing down, and a bot challenge is not answered at all.
+    For six days the 429s on 50 Workday tenants read as a throttle and the
+    alert said to lower WD_TENANT_BURST; a single isolated request then came
+    back `cf-mitigated: challenge`, which proves pacing is the wrong lever -
+    there was nothing to pace. Telling the reader to slow down in that case is
+    the same class of mistake as telling them to prune a board that is merely
+    being throttled.
     """
     if err == "BoardGone" or code in GONE_CODES:
         return "gone"
+    if CHALLENGE_MARK in (err or ""):
+        return "challenged"
     if code in REFUSED_CODES:
         return "refused"
     return "unclear"
@@ -99,6 +116,10 @@ def classify(err, code):
 # it belongs to rather than in one shared sentence.
 TRIAGE_MSG = {
     "gone":    ("the token is gone (404/410)", "repoint or prune them"),
+    "challenged": ("the board served a BOT CHALLENGE (cf-mitigated), "
+                   "the tokens are fine",
+                   "do NOT prune and do NOT re-pace - pacing cannot clear a "
+                   "challenge; cut the footprint with _cadence or drop them"),
     "refused": ("the board is REFUSING us (403/429/503), the tokens are fine",
                 "do NOT prune - wait out the throttle or slow the lane down"),
     "unclear": ("failing for an unclear reason - no HTTP status",
@@ -160,7 +181,13 @@ def sample(task):
         code = getattr(e, "code", None)
         if not isinstance(code, int):
             code = None
-        return src, name, None, (f"HTTP {code}" if code else type(e).__name__), code
+        err = f"HTTP {code}" if code else type(e).__name__
+        # Carry Cloudflare's mitigation through, so classify() can tell a bot
+        # challenge from a throttle. Without this both are "HTTP 429" and get
+        # the remedy for the wrong one.
+        if CHALLENGE_MARK in str(e):
+            err = f"{err} {CHALLENGE_MARK}"
+        return src, name, None, err, code
 
 
 # Hours without a full sweep before board_health calls the poller dead. See the
@@ -274,7 +301,7 @@ def main():
     for key, best, z in regressed:
         print(f"  !! REGRESSED {key} - used to return {best}, now 0 "
               f"for {z} consecutive checks")
-    for bucket in ("gone", "refused", "unclear"):
+    for bucket in ("gone", "challenged", "refused", "unclear"):
         rows = [r for r in broken if r[3] == bucket]
         if not rows:
             continue
@@ -351,6 +378,7 @@ def main():
             # boards when it was one throttle plus two real ones, and the
             # notification is the only part of this most mornings.
             for bucket, label in (("gone", "tokens gone"),
+                                  ("challenged", "boards bot-challenged"),
                                   ("refused", "boards refusing us"),
                                   ("unclear", "failing, cause unclear")):
                 k = sum(1 for r in broken if r[3] == bucket)

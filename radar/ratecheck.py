@@ -127,6 +127,21 @@ HTTP_429 = re.compile(r"HTTP\s*Error\s*429\b"
                       r"|\b429\s*:?\s*Too\s+Many\s+Requests"
                       r"|\bHTTPError\b[^\n]*\b429\b", re.I)
 
+# Cloudflare's own label for a bot challenge, which it serves WITH status 429.
+# fetchcore.req puts the header into the exception message precisely so this
+# can be counted, because the two conditions need opposite responses:
+#
+#   a throttle  -> we are asking too fast; slow down and it clears
+#   a challenge -> we are not a browser; slowing down changes nothing
+#
+# For six days every 429 on 50 Workday tenants was reported as a throttle and
+# this script's own remedy line said to lower WD_TENANT_BURST. On 2026-11-21 a
+# single isolated request to RBC - no concurrency, no burst, nothing to
+# pace - came back `cf-mitigated: challenge`, and three sequential attempts
+# returned it three times while another tenant answered 200 three times. The
+# advice had been pointing at the wrong lever the whole time.
+CF_CHALLENGE = re.compile(r"cf-mitigated", re.I)
+
 # The board label runs to the colon before the error. `- (\S+):` could not
 # match a name containing a space, so every Workday tenant - TC Energy, Sun
 # Life, Canadian Tire - was silently absent from the "boards affected" tally,
@@ -234,6 +249,7 @@ def scan(days, lanes=None):
               - timedelta(days=days)).strftime("%Y-%m-%d")
     runs = collections.Counter()      # (local day, lane) -> runs
     errs = collections.Counter()      # (lane, utc stamp) -> 429s
+    chals = collections.Counter()     # (lane, utc stamp) -> of those, challenges
     boards = collections.Counter()
     day_of = {}
     worst = (0, None, None)           # count, utc stamp, lane
@@ -262,12 +278,14 @@ def scan(days, lanes=None):
                         runs[(day_of[cur], lane)] += 1
             if cur and day_of.get(cur, "") >= cutoff and HTTP_429.search(rest):
                 errs[cur] += 1
+                if CF_CHALLENGE.search(rest):
+                    chals[cur] += 1
                 b = BOARD_RE.match(rest)
                 if b:
                     boards[b.group(1).strip()] += 1
                 if errs[cur] > worst[0]:
                     worst = (errs[cur], cur[1], lane)
-    return runs, errs, boards, worst, day_of
+    return runs, errs, boards, worst, day_of, chals
 
 
 def main():
@@ -281,7 +299,7 @@ def main():
     # the no-sweeps line are printed unconditionally, because they are the two
     # things a caller that asked for silence still needs to hear.
     say = (lambda *x, **k: None) if a.quiet else print
-    runs, errs, boards, worst, day_of = scan(a.days)
+    runs, errs, boards, worst, day_of, chals = scan(a.days)
     if not runs:
         print(f"  no sweeps logged in the last {a.days} days")
         return 2
@@ -352,15 +370,33 @@ def main():
         else:
             what = f"{by_day[0]} 429s across the {by_day[2]} lane"
             lane, total = by_day[2], by_day[0]
-        msg = (f"Radar rate-limited: {what} on {today}, {total} in the {lane} "
-               f"lane today. Worst board: "
-               f"{boards.most_common(1)[0][0] if boards else '?'}. "
-               f"Lower WD_TENANT_BURST in adapters/workday.py.")
+        # Which fault is it? Counted from the day's own log lines rather than
+        # assumed, because the remedy differs completely and the old fixed
+        # sentence was wrong for six days running.
+        day_429 = sum(v for k, v in errs.items()
+                      if day_of.get(k, "") == today)
+        day_chal = sum(v for k, v in chals.items()
+                       if day_of.get(k, "") == today)
+        worst_board = boards.most_common(1)[0][0] if boards else "?"
+        if day_chal and day_chal * 2 >= day_429:
+            msg = (f"Radar BOT-CHALLENGED, not throttled: {what} on {today}, "
+                   f"{day_chal} of {day_429} refusals carry "
+                   f"cf-mitigated. Pacing cannot clear it - one isolated "
+                   f"request gets the same answer. Worst board: "
+                   f"{worst_board}. Cut the footprint with _cadence in "
+                   f"targets.json.")
+        else:
+            msg = (f"Radar rate-limited: {what} on {today}, {total} in the "
+                   f"{lane} lane today. Worst board: {worst_board}. "
+                   f"Lower WD_TENANT_BURST in adapters/workday.py.")
         print(f"\n  !! {msg}")
         if a.notify:
             topic = jr.ntfy_topic()
             if topic:
-                jr.notify([{"score": 0, "title": f"Rate limited: {what}",
+                jr.notify([{"score": 0,
+                            "title": (f"Bot-challenged: {what}"
+                                      if day_chal and day_chal * 2 >= day_429
+                                      else f"Rate limited: {what}"),
                             "company": "job radar",
                             "location": (boards.most_common(1)[0][0]
                                          if boards else "")[:60],

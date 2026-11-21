@@ -32,7 +32,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -652,7 +655,7 @@ class TestRatecheck(unittest.TestCase):
             self._write_logs(d, utc)
             was, self.rc.HERE = self.rc.HERE, d
             try:
-                runs, errs, boards, worst, day_of = self.rc.scan(2, lanes)
+                runs, errs, boards, worst, day_of, _ = self.rc.scan(2, lanes)
             finally:
                 self.rc.HERE = was
         day = sorted({k[0] for k in runs})[0]
@@ -672,7 +675,7 @@ class TestRatecheck(unittest.TestCase):
             self._write_logs(d, utc)
             was, self.rc.HERE = self.rc.HERE, d
             try:
-                runs, _, _, _, _ = self.rc.scan(2)      # the real LANES tuple
+                runs, *_ = self.rc.scan(2)              # the real LANES tuple
             finally:
                 self.rc.HERE = was
         self.assertEqual({k[1] for k in runs}, {"daily", "fast"})
@@ -4134,6 +4137,419 @@ class TestRatecheckRecoveryEndToEnd(unittest.TestCase):
         body = body.split("@check(")[0]
         self.assertIn("-- recovered:", body)
         self.assertIn("rc == 1", body)       # still fails on a live throttle
+
+
+
+class TestNoRetryOn4xx(unittest.TestCase):
+    """Retrying a 429 cost three refused requests per refused query.
+
+    Until 2026-11-21 fetchcore.req retried every exception, 429 included, 3
+    attempts 1s and 2s apart. On that day the daily lane logged 4,081 429s
+    against Workday - about 12,000 actual requests into a wall - and the
+    retries were measurably futile: three sequential attempts against RBC,
+    spaced exactly as req() spaces them, returned `cf-mitigated: challenge`
+    all three times, while Alberta Energy Regulator answered 200 all three
+    times. The tenant decides, not the attempt.
+
+    A 4xx is the server saying the REQUEST is wrong. 408 and 425 are the two
+    in the range that mean "try again", and 5xx and transport errors still
+    retry, which is what the retry loop was written for.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fc = _mod("fc_retry", "fetchcore.py")
+
+    def err(self, code):
+        return urllib.error.HTTPError("http://x", code, "nope", {}, None)
+
+    def test_the_regression_a_429_is_not_retried(self):
+        self.assertFalse(self.fc.retryable(self.err(429)))
+
+    def test_no_4xx_is_retried_except_the_two_that_ask_for_it(self):
+        for code in (400, 401, 403, 404, 405, 410, 422, 429, 451):
+            self.assertFalse(self.fc.retryable(self.err(code)), code)
+        for code in self.fc.RETRYABLE_4XX:
+            self.assertTrue(self.fc.retryable(self.err(code)), code)
+
+    def test_a_5xx_still_retries(self):
+        """The whole point of the retry loop: at 1,370 concurrent tasks a
+        single blip would silently drop a whole board."""
+        for code in (500, 502, 503, 504):
+            self.assertTrue(self.fc.retryable(self.err(code)), code)
+
+    def test_a_transport_failure_still_retries(self):
+        for e in (TimeoutError(), OSError("reset"),
+                  urllib.error.URLError("dns"), ValueError("truncated")):
+            self.assertTrue(self.fc.retryable(e), type(e).__name__)
+
+    def test_a_non_integer_code_does_not_suppress_the_retry(self):
+        """An exception carrying a junk .code must not be read as a 4xx.
+        Same guard as board_health's classifier."""
+        class Weird(Exception):
+            code = "429"
+        self.assertTrue(self.fc.retryable(Weird()))
+
+    def test_req_makes_one_request_for_a_429_and_three_for_a_500(self):
+        """Through req() itself, counting real attempts, because the decision
+        is only worth anything where the loop actually runs.
+
+        urllib.request and time are patched on the REAL modules rather than
+        through fetchcore's references to them: fetchcore does `import
+        urllib.request`, so the module object is shared, and reaching through
+        `fc.urllib` would be exactly the cross-module read into a name no
+        module declares that selftest's boundary check exists to refuse.
+        """
+        calls, slept = [], []
+
+        def fake(code):
+            def open_(r, timeout=None):
+                calls.append(code)
+                raise urllib.error.HTTPError("http://x", code, "nope",
+                                             _Hdrs({}), None)
+            return open_
+
+        keep_open = urllib.request.urlopen
+        keep_sleep = time.sleep
+        time.sleep = slept.append
+        try:
+            for code, want in ((429, 1), (500, 3)):
+                calls.clear()
+                urllib.request.urlopen = fake(code)
+                with self.assertRaises(urllib.error.HTTPError):
+                    self.fc.req("http://x", {"a": 1})
+                self.assertEqual(len(calls), want,
+                                 f"{code} made {len(calls)} attempts")
+        finally:
+            urllib.request.urlopen = keep_open
+            time.sleep = keep_sleep
+        self.assertEqual(slept, [1.0, 2.0], "only the 500 should have slept")
+
+
+class _Hdrs(dict):
+    """Minimal stand-in for an HTTPMessage: .get() and nothing else."""
+
+
+class TestCloudflareChallengeIsRecorded(unittest.TestCase):
+    """Six days of reading a bot challenge as a rate limit.
+
+    Cloudflare serves a managed challenge WITH status 429 and names it in a
+    `cf-mitigated` header. Nothing read that header, so every layer called it
+    a throttle and ratecheck's remedy line said to lower WD_TENANT_BURST - a
+    pacing knob, against a condition that has nothing to do with pacing. A
+    single isolated request to RBC on 2026-11-21 came back challenged, which
+    is the proof that no burst setting was ever involved.
+
+    req() now re-raises with the header in the message, so the log line
+    carries the cause and every reader downstream can tell the two apart.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fc = _mod("fc_cf", "fetchcore.py")
+
+    def raise_with(self, headers, code=429):
+        def open_(r, timeout=None):
+            raise urllib.error.HTTPError("http://x", code,
+                                         "Too Many Requests",
+                                         _Hdrs(headers), None)
+        keep = urllib.request.urlopen
+        keep_sleep, time.sleep = time.sleep, lambda *_: None
+        urllib.request.urlopen = open_
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.fc.req("http://x", {"a": 1})
+            return cm.exception
+        finally:
+            urllib.request.urlopen = keep
+            time.sleep = keep_sleep
+
+    def test_the_mitigation_reaches_the_message(self):
+        e = self.raise_with({"cf-mitigated": "challenge"})
+        self.assertIn("cf-mitigated: challenge", str(e))
+        self.assertIn("429", str(e))
+
+    def test_the_status_code_survives_the_rewrite(self):
+        """board_health.classify reads .code off the exception. Losing it
+        while adding the header would trade one blind spot for another."""
+        e = self.raise_with({"cf-mitigated": "challenge"})
+        self.assertEqual(e.code, 429)
+        self.assertIsInstance(e, urllib.error.HTTPError)
+
+    def test_a_plain_429_is_left_alone(self):
+        e = self.raise_with({})
+        self.assertNotIn("cf-mitigated", str(e))
+        self.assertEqual(e.code, 429)
+
+    def test_a_challenge_on_another_status_is_still_recorded(self):
+        """Cloudflare also serves challenges as 403. The header is the
+        signal, not the status."""
+        e = self.raise_with({"cf-mitigated": "challenge"}, code=403)
+        self.assertIn("cf-mitigated", str(e))
+
+    def test_it_is_exported(self):
+        with open(os.path.join(HERE, "fetchcore.py")) as fh:
+            declared = re.search(r"__all__ = \[(.*?)\]", fh.read(), re.S).group(1)
+        for name in ('"retryable"', '"RETRYABLE_4XX"', '"CF_MITIGATED"'):
+            self.assertIn(name, declared)
+
+
+class TestChallengeIsNotAThrottle(unittest.TestCase):
+    """The two conditions need opposite responses, so they are two buckets.
+
+    A throttle is answered by slowing down. A challenge is not answered at
+    all - the only honest moves are to shrink the footprint or stop. Telling
+    the reader to slow down is the same class of mistake as telling them to
+    prune a board that was merely being throttled, which is the bug this
+    classifier was built to fix three days earlier.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.bh = _mod("bh_cf", "board_health.py")
+        cls.rc = _mod("rc_cf", "ratecheck.py")
+
+    def test_a_challenged_429_is_not_filed_as_refused(self):
+        self.assertEqual(self.bh.classify("HTTP 429 cf-mitigated", 429),
+                         "challenged")
+
+    def test_a_plain_429_is_still_refused(self):
+        self.assertEqual(self.bh.classify("HTTP 429", 429), "refused")
+
+    def test_a_challenge_never_says_prune_or_pace(self):
+        what, remedy = self.bh.TRIAGE_MSG["challenged"]
+        self.assertIn("do NOT prune", remedy)
+        self.assertIn("cannot clear", remedy)
+
+    def test_a_404_still_wins_over_a_challenge_marker(self):
+        """A dead token that happens to be behind Cloudflare is still a dead
+        token, and ordering decides which remedy the reader gets."""
+        self.assertEqual(self.bh.classify("HTTP 404 cf-mitigated", 404),
+                         "gone")
+
+    def test_every_bucket_has_a_message_and_a_remedy(self):
+        for bucket in ("gone", "challenged", "refused", "unclear"):
+            what, remedy = self.bh.TRIAGE_MSG[bucket]
+            self.assertTrue(what and remedy, bucket)
+
+    def test_the_report_and_the_push_both_know_the_new_bucket(self):
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            src = fh.read()
+        self.assertIn('for bucket in ("gone", "challenged", "refused", '
+                      '"unclear")', src)
+        self.assertIn('("challenged", "boards bot-challenged")', src)
+
+    def test_ratecheck_names_the_challenge_when_the_log_shows_one(self):
+        """End to end on the real text the sweep logs."""
+        line = ("- workday/RBC: HTTPError HTTP Error 429: Too Many Requests "
+                "(cf-mitigated: challenge)")
+        code, out = _run_ratecheck(self.rc, [line] * 9)
+        self.assertEqual(code, 1)
+        self.assertIn("BOT-CHALLENGED", out)
+        self.assertIn("Pacing cannot clear it", out)
+        self.assertNotIn("WD_TENANT_BURST", out)
+
+    def test_the_regression_a_plain_throttle_keeps_the_pacing_advice(self):
+        """The old wording is right for a real throttle and must survive."""
+        line = "- workday/RBC: HTTPError HTTP Error 429: Too Many Requests"
+        code, out = _run_ratecheck(self.rc, [line] * 9)
+        self.assertEqual(code, 1)
+        self.assertIn("rate-limited", out)
+        self.assertIn("WD_TENANT_BURST", out)
+        self.assertNotIn("BOT-CHALLENGED", out)
+
+    def test_a_minority_of_challenges_does_not_rename_a_throttle(self):
+        """Mixed evidence stays a throttle: the challenge wording tells the
+        reader pacing is useless, and that must need a majority to say."""
+        chal = ("- workday/RBC: HTTPError HTTP Error 429: Too Many Requests "
+                "(cf-mitigated: challenge)")
+        plain = "- workday/BMO: HTTPError HTTP Error 429: Too Many Requests"
+        code, out = _run_ratecheck(self.rc, [chal] * 2 + [plain] * 8)
+        self.assertIn("rate-limited", out)
+        self.assertNotIn("BOT-CHALLENGED", out)
+
+
+def _run_ratecheck(rc, lines):
+    """Run ratecheck.main() over a synthetic one-run radar.log."""
+    d = tempfile.mkdtemp()
+    ts = (datetime.now(timezone.utc) - timedelta(minutes=5)
+          ).strftime("%Y-%m-%dT%H:%MZ")
+    with open(os.path.join(d, "radar.log"), "w") as fh:
+        fh.write(f"# Job Radar - NEW SINCE LAST RUN - {ts}\n")
+        fh.write("\n".join(lines) + "\n")
+    keep = (rc.HERE, rc.LANES, sys.argv)
+    buf = io.StringIO()
+    try:
+        rc.HERE, rc.LANES = d, (("daily", "radar.log"),)
+        sys.argv = ["ratecheck.py", "--days", "2", "--quiet"]
+        with contextlib.redirect_stdout(buf):
+            code = rc.main()
+    finally:
+        rc.HERE, rc.LANES, sys.argv = keep
+    return code, buf.getvalue()
+
+
+class TestPlatformCadence(unittest.TestCase):
+    """Polling 50 enterprise tenants every 30 minutes, for one job search.
+
+    13 search terms x 50 Workday tenants is 650 queries a run, and the daily
+    lane runs 26 times a day: 16,900 queries a day at RBC, TD, BMO, CIBC and
+    46 others. Disproportionate however they answer it, and most of it buys
+    nothing - an enterprise req lives for weeks, so asking every half hour
+    finds the same posting 26 times.
+
+    A pause could not express this: it is all-or-nothing and it expires. A
+    cadence says "poll this platform at these hours", which is the actual
+    intent, and it is stateless - the clock decides, so two lanes, a manual
+    run and a dry run all agree without a lock or a file.
+
+    Every malformed shape fails toward POLLING and says so, exactly like
+    _paused. The opposite direction lets one typo cut a platform's coverage
+    by 85% while every lane keeps reporting success.
+    """
+
+    def at(self, hour, tg=None, minute=10):
+        tg = tg if tg is not None else {
+            "_cadence": {"workday": {"hours": [7, 11, 15, 19]}}}
+        now = datetime(2026, 11, 21, hour, minute).astimezone()
+        return jr.paced_sources(tg, now)
+
+    def test_the_whole_design_polled_in_its_hours_skipped_otherwise(self):
+        for hour in (7, 11, 15, 19):
+            skip, probs = self.at(hour)
+            self.assertEqual(skip, {}, f"{hour}:10 should poll")
+            self.assertEqual(probs, [])
+        for hour in (6, 8, 12, 20, 23, 0):
+            skip, _ = self.at(hour)
+            self.assertIn("workday", skip, f"{hour}:10 should skip")
+
+    def test_the_skip_reason_names_the_next_slot(self):
+        """A suppression has to say when it ends, or it is indistinguishable
+        from breakage - the same reason a pause prints its expiry."""
+        skip, _ = self.at(8)
+        self.assertIn("next 11:00 today", skip["workday"])
+        skip, _ = self.at(21)
+        self.assertIn("next 07:00 tomorrow", skip["workday"])
+
+    def test_an_hour_boundary_is_inclusive_for_the_whole_hour(self):
+        """Hour granularity is the contract: a lane that runs twice in an
+        hour polls twice. Pinned so it cannot drift into minute logic
+        silently coupled to cron's :07/:37."""
+        for minute in (0, 7, 37, 59):
+            skip, _ = self.at(11, minute=minute)
+            self.assertEqual(skip, {}, f"11:{minute:02d}")
+
+    def test_an_unreadable_cadence_polls_rather_than_skips(self):
+        for bad in ({"hours": []}, {"hours": "7,11"}, {}, None, 7, [7, 11],
+                    {"hours": [7, 99]}, {"hours": [7, "11"]},
+                    {"hours": [7, True]}):
+            skip, probs = self.at(9, {"_cadence": {"workday": bad}})
+            self.assertEqual(skip, {}, f"{bad!r} suppressed a poll")
+            self.assertTrue(probs, f"{bad!r} complained about nothing")
+
+    def test_a_list_instead_of_an_object_paces_nothing(self):
+        skip, probs = self.at(9, {"_cadence": ["workday"]})
+        self.assertEqual(skip, {})
+        self.assertTrue(probs)
+
+    def test_no_cadence_at_all_is_not_a_problem(self):
+        self.assertEqual(self.at(9, {}), ({}, []))
+        self.assertEqual(self.at(9, {"_cadence": {}}), ({}, []))
+
+    def test_underscore_keys_are_prose_not_platforms(self):
+        """targets.json documents itself in _note keys everywhere else, and
+        _paused learned this the hard way - its _note was read as a platform
+        and complained on every single run."""
+        tg = {"_cadence": {"_note": "prose", "_why": "more prose",
+                           "workday": {"hours": [7]}}}
+        skip, probs = self.at(9, tg)
+        self.assertEqual(probs, [])
+        self.assertEqual(list(skip), ["workday"])
+
+    def test_one_bad_entry_does_not_hide_a_good_one(self):
+        tg = {"_cadence": {"workday": {"hours": [7]}, "lever": {"hours": []}}}
+        skip, probs = self.at(9, tg)
+        self.assertEqual(list(skip), ["workday"])
+        self.assertEqual(len(probs), 1)
+
+    def test_it_is_exported(self):
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            declared = re.search(r"__all__ = \[(.*?)\n\]", fh.read(),
+                                 re.S).group(1)
+        self.assertIn('"paced_sources"', declared)
+        self.assertIn('"PACE_KEY"', declared)
+
+
+class TestCadenceIsWiredUp(unittest.TestCase):
+    """The helper being right is not the lanes honouring it - same as the
+    pause. Each test pins one call site."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            cls.tg = json.load(fh)
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            cls.jr_src = fh.read()
+
+    def test_workday_is_on_a_reduced_cadence(self):
+        spec = (self.tg.get("_cadence") or {}).get("workday")
+        self.assertIsInstance(spec, dict)
+        self.assertGreaterEqual(len(spec["hours"]), 2)
+        _, probs = jr.paced_sources(self.tg)
+        self.assertEqual(probs, [])
+
+    def test_the_boards_are_still_in_targets(self):
+        """A cadence must not be implemented by deleting the board list - the
+        50 tenants, their clusters and their sites are not re-derivable."""
+        self.assertGreaterEqual(len(self.tg["workday"]), 50)
+
+    def test_the_sweep_skips_a_paced_platform(self):
+        self.assertIn("paced, pace_problems = paced_sources(tg)", self.jr_src)
+        self.assertRegex(self.jr_src,
+                         r"if src in paced:\s*\n(\s*#.*\n)*\s*"
+                         r"pace_skipped\[src\] = len\(tg\.get\(src, \[\]\)\)")
+
+    def test_a_pause_outranks_a_cadence(self):
+        """Both suppress, and a platform that is both must be reported as
+        paused - the stronger and time-boxed statement - not as paced."""
+        self.assertLess(self.jr_src.index("if src in paused:"),
+                        self.jr_src.index("if src in paced:"))
+
+    def test_the_sweep_footer_announces_it(self):
+        """An unannounced suppression is indistinguishable from a bug."""
+        self.assertIn("Platforms on a reduced cadence", self.jr_src)
+        self.assertIn("`_cadence` is malformed", self.jr_src)
+
+    def test_morning_check_reports_it_even_in_a_polling_hour(self):
+        """"Not polled right now" and "not polled at all today" look the same
+        from outside, and only one of them is fine."""
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        self.assertIn("paced, pace_problems = jr.paced_sources(tg)", mc)
+        self.assertIn("REDUCED CADENCE", mc)
+
+    def test_selftest_bounds_it(self):
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn('@check(3, "any platform cadence is well-formed and '
+                      'leaves coverage")', st)
+        self.assertIn("MIN_SLOTS", st)
+
+    def test_board_health_deliberately_does_NOT_honour_the_cadence(self):
+        """A deliberate asymmetry, so it gets a test rather than a comment.
+
+        board_health samples each board ONCE a day - 50 requests for all of
+        Workday - and it is the thing that notices a board has stopped
+        answering. If it honoured the cadence it would skip Workday whenever
+        the 06:50 run fell outside a slot, the error counters would never
+        move, and the radar would lose the one lane that can tell a dead
+        token from a refusal. It honours the PAUSE, which is bounded and
+        total; a cadence is neither.
+        """
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            bh = fh.read()
+        self.assertIn("jr.paused_sources(tg)", bh)
+        self.assertNotIn("paced_sources", bh)
 
 
 if __name__ == "__main__":

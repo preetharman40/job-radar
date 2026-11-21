@@ -78,7 +78,8 @@ __all__ = [
     "tracker_row_active", "find_tracker_dupe",
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
-    "atomic_write", "PAUSE_KEY", "paused_sources",
+    "atomic_write", "PAUSE_KEY", "paused_sources", "PACE_KEY",
+    "paced_sources",
     "notify", "ntfy_topic",
 ]
 
@@ -904,6 +905,67 @@ class FileLock:
 # and nothing can be forgotten. Until then every layer that can speak says so
 # - the sweep footer, board_health, morning_check and selftest - because a
 # suppression nobody can see is indistinguishable from a bug.
+PACE_KEY = "_cadence"
+
+
+def paced_sources(tg, now=None):
+    """-> ({platform: "why it is not polled now"}, [complaint, ...])
+
+    A platform in `tg[PACE_KEY]` is polled only during the LOCAL hours it
+    lists, and skipped on every other run. This exists because a pause and a
+    poll are not the only two options.
+
+    Workday is the case it was written for. 50 enterprise tenants x 13 search
+    terms is 650 queries a run, and the daily lane runs 26 times a day: 16,900
+    queries a day at RBC, TD, BMO, CIBC, Manulife and 45 others, for a
+    personal job search. That is disproportionate however they respond to it,
+    and most of it buys nothing - an enterprise req lives for weeks, so asking
+    every 30 minutes finds the same postings 26 times. Four polls a day is
+    four chances to see a new req on the day it opens, at 15% of the requests.
+
+    LOCAL hours, not UTC, because cron runs local and the person reading the
+    config thinks in local. DST is then somebody else's problem, correctly.
+
+    Stateless on purpose: the decision comes from the clock alone, so two
+    lanes, a manual run and a dry run all agree without a lock or a file
+    recording "when did we last poll Workday".
+
+    Like `paused_sources`, every malformed shape fails toward POLLING and says
+    so. The opposite direction lets one typo quietly cut a platform's coverage
+    by 85% while every lane keeps reporting success.
+    """
+    raw = tg.get(PACE_KEY) or {}
+    now = now or datetime.now().astimezone()
+    skip, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{PACE_KEY} must be an object of platform -> "
+                    f"{{\"hours\": [...]}}, got {type(raw).__name__} - "
+                    f"ignoring it, every platform polls every run"]
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_"):
+            continue                      # prose, same as everywhere else
+        hours = spec.get("hours") if isinstance(spec, dict) else None
+        if not isinstance(hours, list) or not hours:
+            problems.append(f"{src}: needs a non-empty \"hours\" list, got "
+                            f"{spec!r} - polling it every run")
+            continue
+        bad = [h for h in hours
+               if not isinstance(h, int) or isinstance(h, bool)
+               or not 0 <= h <= 23]
+        if bad:
+            problems.append(f"{src}: hours must be integers 0-23, got "
+                            f"{bad!r} - polling it every run")
+            continue
+        if now.hour in hours:
+            continue                      # this is one of its slots
+        later = sorted(h for h in hours if h > now.hour)
+        nxt = (f"{later[0]:02d}:00 today" if later
+               else f"{min(hours):02d}:00 tomorrow")
+        skip[src] = (f"polls at {', '.join('%02d:00' % h for h in sorted(hours))} "
+                     f"- next {nxt}")
+    return skip, problems
+
+
 PAUSE_KEY = "_paused"
 
 
@@ -1544,12 +1606,19 @@ def main():
     # own business: adapters.expand() asks it.
     tasks = []
     paused, pause_problems = paused_sources(tg)
-    pause_skipped = {}
+    paced, pace_problems = paced_sources(tg)
+    pause_skipped, pace_skipped = {}, {}
     for src, fn in ADAPTERS.items():
         if src in paused:
             # Counted, not silently dropped: the footer prints how many boards
             # this cost so the number is never a mystery.
             pause_skipped[src] = len(tg.get(src, []))
+            continue
+        if src in paced:
+            # Same contract as a pause: skipped, counted, and said out loud.
+            # A pause is checked first because it is the stronger statement -
+            # a platform that is both paused and paced is paused.
+            pace_skipped[src] = len(tg.get(src, []))
             continue
         for tok in tg.get(src, []):
             for task in adapters.expand(src, tok):
@@ -1909,6 +1978,15 @@ def main():
     if pause_problems:
         L += ["---", "**`_paused` is malformed — the platforms below are being "
                      "polled normally:**"] + [f"- ⚠️ {p}" for p in pause_problems]
+    if pace_skipped:
+        L += ["---", "**Platforms on a reduced cadence — not polled this "
+                     "run:**"] + \
+             [f"- {src}: {pace_skipped[src]} boards, {paced[src]}"
+              for src in sorted(pace_skipped)]
+    if pace_problems:
+        L += ["---", "**`_cadence` is malformed — the platforms below are "
+                     "being polled every run:**"] + \
+             [f"- ⚠️ {p}" for p in pace_problems]
     if errors:
         L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
              [f"- {e}" for e in errors]

@@ -593,6 +593,44 @@ def _boards():
     return not problems, f"targets {nt}, fast {nf}" if not problems else "; ".join(problems)
 
 
+@check(3, "any platform cadence is well-formed and leaves coverage")
+def _cadence():
+    """A reduced cadence is a deliberate suppression too, so same contract.
+
+    Three things fail:
+
+      * a malformed `_cadence` entry, which fails toward polling every run -
+        so the footprint reduction silently does not happen.
+      * fewer than MIN_SLOTS hours. One slot a day means a single missed cron
+        run blinds the platform for 24 hours with nothing going red; two is
+        the floor at which the mechanism tolerates one failure.
+      * a paced platform with no boards left in targets.json, which is a
+        deletion wearing the costume of a cadence - the same failure the
+        pause check guards against.
+    """
+    MIN_SLOTS = 2
+    sys.path.insert(0, HERE)
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    _, problems = jr.paced_sources(t)
+    raw = t.get(jr.PACE_KEY) or {}
+    paced = {k: v for k, v in raw.items() if not k.startswith("_")}
+    for src, spec in sorted(paced.items()):
+        hours = (spec or {}).get("hours") if isinstance(spec, dict) else None
+        if isinstance(hours, list) and 0 < len(hours) < MIN_SLOTS:
+            problems.append(f"{src} polls only {len(hours)}x a day - one "
+                            f"missed run blinds it for a day")
+        if not t.get(src):
+            problems.append(f"{src} is paced but has no boards in targets")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not paced:
+        return True, "nothing paced"
+    return True, "; ".join(
+        f"{src} polls {len(spec['hours'])}x/day ({len(t.get(src, []))} boards)"
+        for src, spec in sorted(paced.items()))[:140]
+
+
 @check(3, "any platform pause is well-formed and time-boxed")
 def _pause():
     """A pause is a deliberate suppression, so it is reported, not failed on.

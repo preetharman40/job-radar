@@ -56,7 +56,7 @@ echo "---- 7. are the boards answering, or refusing us? ----"
 # affected boards - which is what you need to act - and flips the verdict.
 ./ratecheck.py --days 2 || bad=1
 echo
-echo "---- 7b. platforms deliberately paused ----"
+echo "---- 7b. platforms deliberately paused or paced ----"
 # A pause is the one suppression that looks exactly like breakage from the
 # outside: boards stop being polled and nothing errors. It expires on its own,
 # so it cannot be forgotten forever - but it still gets said out loud here
@@ -68,14 +68,29 @@ sys.path.insert(0, ".")
 import job_radar as jr
 tg = json.load(open(jr.TARGETS))
 live, problems = jr.paused_sources(tg)
+paced, pace_problems = jr.paced_sources(tg)
 for p in problems:
     print(f"  !! _paused is malformed - {p}")
-if not live and not problems:
-    print("  none - every platform is being polled")
+for p in pace_problems:
+    print(f"  !! _cadence is malformed - {p}")
+if not (live or problems or paced or pace_problems):
+    print("  none - every platform is polled on every run")
 for src in sorted(live):
     n = len(tg.get(src, []))
     print(f"  {src} PAUSED until {live[src]} - {n} boards not polled "
           f"(resumes by itself, no action needed)")
+# A cadence is reported whether or not THIS hour is one of its slots, because
+# "not polled right now" and "not polled at all today" look identical from
+# the outside and only one of them is fine.
+cad = (tg.get(jr.PACE_KEY) or {})
+for src in sorted(k for k in cad if not k.startswith("_")):
+    hours = (cad[src] or {}).get("hours") or []
+    n = len(tg.get(src, []))
+    state = paced.get(src)
+    print(f"  {src} REDUCED CADENCE - {n} boards, "
+          f"{len(hours)} polls/day at "
+          f"{', '.join('%02d:00' % h for h in sorted(hours))}"
+          f"{' - skipped this hour' if state else ' - polling this hour'}")
 EOJ
 echo
 echo "---- 8. boards the mail lane added itself ----"
