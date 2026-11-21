@@ -655,7 +655,7 @@ class TestRatecheck(unittest.TestCase):
             self._write_logs(d, utc)
             was, self.rc.HERE = self.rc.HERE, d
             try:
-                runs, errs, boards, worst, day_of, _ = self.rc.scan(2, lanes)
+                runs, errs, boards, worst, day_of, *_ = self.rc.scan(2, lanes)
             finally:
                 self.rc.HERE = was
         day = sorted({k[0] for k in runs})[0]
@@ -2623,16 +2623,25 @@ class TestRatecheckExitCodes(unittest.TestCase):
                       "Too Many Requests"] * n
         with open(os.path.join(d, "radar.log"), "w") as fh:
             fh.write("\n".join(lines) + ("\n" if lines else ""))
-        keep = (rc_mod.HERE, rc_mod.LANES, sys.argv)
+        # An EMPTY targets.json on purpose. These cases are about the
+        # alert thresholds, and the live config accepts Workday's refusals
+        # outright - pointing at it made nine of these tests pass a
+        # suppression off as a threshold result. See
+        # TestAcceptanceCannotGoDeaf for the envelope's own tests.
+        tgf = os.path.join(d, "targets.json")
+        with open(tgf, "w") as fh:
+            fh.write("{}")
+        keep = (rc_mod.HERE, rc_mod.LANES, jr.TARGETS, sys.argv)
         buf = io.StringIO()
         try:
             rc_mod.HERE = d
             rc_mod.LANES = (("daily", "radar.log"),)
+            jr.TARGETS = tgf
             sys.argv = ["ratecheck.py"] + list(argv)
             with contextlib.redirect_stdout(buf):
                 code = rc_mod.main()
         finally:
-            rc_mod.HERE, rc_mod.LANES, sys.argv = keep
+            rc_mod.HERE, rc_mod.LANES, jr.TARGETS, sys.argv = keep
         return code, buf.getvalue()
 
     def test_a_quiet_lane_is_rc_0(self):
@@ -4064,15 +4073,24 @@ class TestRatecheckRecoveryEndToEnd(unittest.TestCase):
                       "Too Many Requests"] * n
         with open(os.path.join(d, "radar.log"), "w") as fh:
             fh.write("\n".join(lines) + "\n")
-        keep = (rc.HERE, rc.LANES, sys.argv)
+        # An EMPTY targets.json on purpose. These cases are about the
+        # alert thresholds, and the live config accepts Workday's refusals
+        # outright - pointing at it made nine of these tests pass a
+        # suppression off as a threshold result. See
+        # TestAcceptanceCannotGoDeaf for the envelope's own tests.
+        tgf = os.path.join(d, "targets.json")
+        with open(tgf, "w") as fh:
+            fh.write("{}")
+        keep = (rc.HERE, rc.LANES, jr.TARGETS, sys.argv)
         buf = io.StringIO()
         try:
             rc.HERE, rc.LANES = d, (("daily", "radar.log"),)
+            jr.TARGETS = tgf
             sys.argv = ["ratecheck.py"] + list(argv)
             with contextlib.redirect_stdout(buf):
                 code = rc.main()
         finally:
-            rc.HERE, rc.LANES, sys.argv = keep
+            rc.HERE, rc.LANES, jr.TARGETS, sys.argv = keep
         return code, buf.getvalue()
 
     def test_the_regression_a_finished_incident_is_rc_0(self):
@@ -4135,7 +4153,10 @@ class TestRatecheckRecoveryEndToEnd(unittest.TestCase):
             st = fh.read()
         body = st.split('@check(4, "no lane is being rate-limited")')[1]
         body = body.split("@check(")[0]
-        self.assertIn("-- recovered:", body)
+        # The grep is generalised to any "-- " explanation line, because
+        # rc=0 now covers a recovery AND an accepted condition; asserting the
+        # literal "-- recovered:" would have forbidden the second one.
+        self.assertIn('startswith("--")', body)
         self.assertIn("rc == 1", body)       # still fails on a live throttle
 
 
@@ -4377,15 +4398,22 @@ def _run_ratecheck(rc, lines):
     with open(os.path.join(d, "radar.log"), "w") as fh:
         fh.write(f"# Job Radar - NEW SINCE LAST RUN - {ts}\n")
         fh.write("\n".join(lines) + "\n")
-    keep = (rc.HERE, rc.LANES, sys.argv)
+    # Empty config: these cases are about the challenge WORDING, and the live
+    # targets.json accepts Workday's refusals, which would suppress the very
+    # message under test.
+    tgf = os.path.join(d, "targets.json")
+    with open(tgf, "w") as fh:
+        fh.write("{}")
+    keep = (rc.HERE, rc.LANES, jr.TARGETS, sys.argv)
     buf = io.StringIO()
     try:
         rc.HERE, rc.LANES = d, (("daily", "radar.log"),)
+        jr.TARGETS = tgf
         sys.argv = ["ratecheck.py", "--days", "2", "--quiet"]
         with contextlib.redirect_stdout(buf):
             code = rc.main()
     finally:
-        rc.HERE, rc.LANES, sys.argv = keep
+        rc.HERE, rc.LANES, jr.TARGETS, sys.argv = keep
     return code, buf.getvalue()
 
 
@@ -4550,6 +4578,268 @@ class TestCadenceIsWiredUp(unittest.TestCase):
             bh = fh.read()
         self.assertIn("jr.paused_sources(tg)", bh)
         self.assertNotIn("paced_sources", bh)
+
+
+
+class TestAcceptedRefusals(unittest.TestCase):
+    """The only suppression in the radar whose failure mode is silence.
+
+    A pause stops polling and a cadence polls less; both cost coverage you
+    can see in a footer. An acceptance changes neither - the boards are still
+    polled, still refusing - and only agrees not to say so. A wrong one is
+    invisible by construction, which is why every shape below has to fail
+    toward ALERTING.
+
+    It exists because the Workday refusals are understood, permanent and not
+    ours to fix: Cloudflare serves a bot challenge on 41 of 50 tenants and
+    nothing on this side clears it. Being paged every six hours for a week
+    about a decision already taken is how people learn to ignore a channel.
+    """
+
+    def spec(self, **over):
+        s = {"until": "2099-01-01T00:00:00Z", "why": "x" * 70,
+             "ceiling_per_run": 500, "ceiling_per_day": 5000}
+        s.update(over)
+        return s
+
+    def acc(self, spec, platform="workday"):
+        return jr.accepted_refusals({"_accepted": {platform: spec}})
+
+    def test_a_well_formed_acceptance_is_in_force(self):
+        live, probs = self.acc(self.spec())
+        self.assertEqual(probs, [])
+        self.assertEqual(list(live), ["workday"])
+
+    def test_the_whole_design_an_expiry_un_suppresses_by_itself(self):
+        """Not a complaint - an expiry doing its job is the design working,
+        and the alert it lets through is the report. This is what makes the
+        decision reviewable without anyone remembering to review it."""
+        live, probs = self.acc(self.spec(until="2020-01-01T00:00:00Z"))
+        self.assertEqual(live, {})
+        self.assertEqual(probs, [])
+
+    def test_the_expiry_boundary_is_not_off_by_one(self):
+        past = (datetime.now(timezone.utc) - timedelta(seconds=30))
+        soon = (datetime.now(timezone.utc) + timedelta(minutes=5))
+        fmt = "%Y-%m-%dT%H:%M:%SZ"
+        self.assertEqual(self.acc(self.spec(until=past.strftime(fmt)))[0], {})
+        self.assertIn("workday",
+                      self.acc(self.spec(until=soon.strftime(fmt)))[0])
+
+    def test_a_missing_field_accepts_nothing(self):
+        for drop in ("until", "why", "ceiling_per_run", "ceiling_per_day"):
+            s = self.spec()
+            del s[drop]
+            live, probs = self.acc(s)
+            self.assertEqual(live, {}, f"accepted without {drop}")
+            self.assertIn(drop, probs[0])
+
+    def test_a_ceiling_must_be_a_positive_integer(self):
+        """A ceiling of 0 or None would accept a condition at any size, which
+        is the difference between "we expect ~400 refusals" and "we have
+        stopped looking"."""
+        for bad in (0, -1, None, "500", 1.5, True):
+            for key in ("ceiling_per_run", "ceiling_per_day"):
+                live, probs = self.acc(self.spec(**{key: bad}))
+                self.assertEqual(live, {}, f"{key}={bad!r} was accepted")
+                self.assertTrue(probs)
+
+    def test_a_naive_or_unreadable_expiry_accepts_nothing(self):
+        for bad in ("2099-01-01T00:00:00", "soon", "", 2099, None):
+            live, probs = self.acc(self.spec(until=bad))
+            self.assertEqual(live, {}, f"until={bad!r} was accepted")
+            self.assertTrue(probs)
+
+    def test_a_non_object_spec_accepts_nothing(self):
+        for bad in ("yes", 1, ["workday"], None):
+            live, probs = self.acc(bad)
+            self.assertEqual(live, {})
+            self.assertTrue(probs)
+
+    def test_a_list_instead_of_an_object_accepts_nothing(self):
+        live, probs = jr.accepted_refusals({"_accepted": ["workday"]})
+        self.assertEqual(live, {})
+        self.assertTrue(probs)
+
+    def test_no_acceptance_at_all_is_not_a_problem(self):
+        self.assertEqual(jr.accepted_refusals({}), ({}, []))
+        self.assertEqual(jr.accepted_refusals({"_accepted": {}}), ({}, []))
+
+    def test_underscore_keys_are_prose_not_platforms(self):
+        live, probs = jr.accepted_refusals(
+            {"_accepted": {"_note": "prose", "workday": self.spec()}})
+        self.assertEqual(probs, [])
+        self.assertEqual(list(live), ["workday"])
+
+    def test_one_bad_entry_does_not_accept_or_hide_the_other(self):
+        live, probs = jr.accepted_refusals(
+            {"_accepted": {"workday": self.spec(), "lever": {"why": "x"}}})
+        self.assertEqual(list(live), ["workday"])
+        self.assertEqual(len(probs), 1)
+
+    def test_it_is_exported(self):
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            declared = re.search(r"__all__ = \[(.*?)\n\]", fh.read(),
+                                 re.S).group(1)
+        self.assertIn('"accepted_refusals"', declared)
+        self.assertIn('"ACCEPT_KEY"', declared)
+
+
+class TestAcceptanceCannotGoDeaf(unittest.TestCase):
+    """Through ratecheck, where the suppression actually happens.
+
+    Each test is one way the envelope could have hidden something real. The
+    rule it enforces: acceptance applies only when EVERY refusal today
+    belongs to an accepted platform AND sits inside that platform's measured
+    ceilings. Anything else alerts.
+    """
+
+    WD = ("- workday/RBC: HTTPError HTTP Error 429: Too Many Requests "
+          "(cf-mitigated: challenge)")
+    GH = "- greenhouse/stripe: HTTPError HTTP Error 429: Too Many Requests"
+    NOBOARD = "HTTPError HTTP Error 429: Too Many Requests"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rc = _mod("rc_accept", "ratecheck.py")
+
+    def spec(self, **over):
+        s = {"until": "2099-01-01T00:00:00Z", "why": "x" * 70,
+             "ceiling_per_run": 500, "ceiling_per_day": 5000}
+        s.update(over)
+        return s
+
+    def go(self, lines, accepted=None, runs=1):
+        """Run main() over a synthetic log with a synthetic targets.json.
+
+        NOT named `run`: that is unittest.TestCase.run, and shadowing it
+        makes every test in the class fail with "'TextTestResult' object is
+        not iterable" from inside the runner.
+        """
+        rc = self.rc
+        d = tempfile.mkdtemp()
+        now = datetime.now(timezone.utc)
+        out = []
+        for i in range(runs):
+            ts = (now - timedelta(minutes=40 * (runs - i))
+                  ).strftime("%Y-%m-%dT%H:%MZ")
+            out.append(f"# Job Radar - NEW SINCE LAST RUN - {ts}")
+            out += lines
+        with open(os.path.join(d, "radar.log"), "w") as fh:
+            fh.write("\n".join(out) + "\n")
+        tgf = os.path.join(d, "targets.json")
+        with open(tgf, "w") as fh:
+            json.dump({"_accepted": accepted} if accepted else {}, fh)
+        keep = (rc.HERE, rc.LANES, jr.TARGETS, sys.argv)
+        buf = io.StringIO()
+        try:
+            rc.HERE, rc.LANES = d, (("daily", "radar.log"),)
+            jr.TARGETS = tgf
+            sys.argv = ["ratecheck.py", "--days", "2", "--quiet"]
+            with contextlib.redirect_stdout(buf):
+                code = rc.main()
+        finally:
+            rc.HERE, rc.LANES, jr.TARGETS, sys.argv = keep
+        return code, buf.getvalue()
+
+    def test_the_whole_design_an_accepted_platform_does_not_alert(self):
+        code, out = self.go([self.WD] * 9, {"workday": self.spec()})
+        self.assertEqual(code, 0)
+        self.assertIn("accepted", out)
+        self.assertNotIn("!!", out)
+
+    def test_the_total_is_still_reported(self):
+        """Accepted is not hidden. The number has to stay on the page or the
+        next reader cannot tell a steady condition from a growing one."""
+        code, out = self.go([self.WD] * 9, {"workday": self.spec()})
+        self.assertIn("9 refusals", out)
+        self.assertIn("2099-01-01", out, "the expiry must be visible")
+
+    def test_an_unaccepted_platform_breaks_the_whole_acceptance(self):
+        """ONE greenhouse refusal among nine accepted ones must alert. This
+        is the test that stops the envelope becoming a blanket."""
+        code, out = self.go([self.WD] * 9 + [self.GH],
+                             {"workday": self.spec()})
+        self.assertEqual(code, 1)
+        self.assertIn("!!", out)
+        self.assertIn("greenhouse is not accepted", out)
+
+    def test_exceeding_the_per_run_ceiling_alerts(self):
+        code, out = self.go([self.WD] * 12,
+                             {"workday": self.spec(ceiling_per_run=11)})
+        self.assertEqual(code, 1)
+        self.assertIn("over its ceiling", out)
+
+    def test_exceeding_the_daily_ceiling_alerts(self):
+        """Each run inside the per-run ceiling, the day over its own - the
+        slow-bleed shape, which a per-run ceiling alone cannot see."""
+        code, out = self.go([self.WD] * 6, runs=3,
+                             accepted={"workday": self.spec(
+                                 ceiling_per_run=10, ceiling_per_day=15)})
+        self.assertEqual(code, 1)
+        self.assertIn("daily ceiling", out)
+
+    def test_an_expired_acceptance_alerts(self):
+        code, out = self.go([self.WD] * 9,
+                             {"workday": self.spec(
+                                 until="2020-01-01T00:00:00Z")})
+        self.assertEqual(code, 1)
+        self.assertIn("!!", out)
+
+    def test_a_malformed_acceptance_alerts_and_says_so(self):
+        code, out = self.go([self.WD] * 9,
+                             {"workday": self.spec(ceiling_per_run=0)})
+        self.assertEqual(code, 1)
+        self.assertIn("_accepted is malformed", out)
+
+    def test_a_refusal_with_no_readable_board_blocks_acceptance(self):
+        """"Refusals I cannot attribute" must never be filed under "refusals
+        we agreed to ignore". If the log shape ever changes so boards stop
+        parsing, this fails loudly instead of accepting everything."""
+        code, out = self.go([self.WD] * 9 + [self.NOBOARD] * 3,
+                             {"workday": self.spec()})
+        self.assertEqual(code, 1)
+        self.assertIn("could not be attributed", out)
+
+    def test_no_acceptance_configured_still_alerts(self):
+        code, out = self.go([self.WD] * 9)
+        self.assertEqual(code, 1)
+
+    def test_acceptance_cannot_create_an_alert(self):
+        """A quiet day must stay quiet and must not grow an acceptance note
+        explaining a suppression of nothing."""
+        code, out = self.go([self.WD], {"workday": self.spec()})
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), "")
+
+    def test_selftest_bounds_the_acceptance(self):
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn('@check(3, "any accepted refusals are bounded and '
+                      'justified")', st)
+        for guard in ("MAX_ACCEPT_DAYS", "MIN_WHY"):
+            self.assertIn(guard, st)
+
+    def test_morning_check_prints_it_every_day(self):
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        self.assertIn("jr.accepted_refusals(tg)", mc)
+        self.assertIn("REFUSALS ACCEPTED until", mc)
+
+    def test_the_live_config_accepts_workday_and_is_bounded(self):
+        """The decision taken on 2026-11-21: live with the reduced coverage.
+        Pinned so that lifting it is a deliberate edit, and bounded so it
+        lifts itself if nobody edits anything."""
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            tg = json.load(fh)
+        live, probs = jr.accepted_refusals(tg)
+        self.assertEqual(probs, [])
+        self.assertIn("workday", live)
+        when = datetime.fromisoformat(
+            live["workday"]["until"].replace("Z", "+00:00"))
+        days = (when - datetime.now(timezone.utc)).total_seconds() / 86400.0
+        self.assertLess(days, 30, "an acceptance this long is not a review")
+        self.assertIn("cf-mitigated", live["workday"]["why"])
 
 
 if __name__ == "__main__":

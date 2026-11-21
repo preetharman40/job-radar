@@ -73,7 +73,14 @@ for p in problems:
     print(f"  !! _paused is malformed - {p}")
 for p in pace_problems:
     print(f"  !! _cadence is malformed - {p}")
-if not (live or problems or paced or pace_problems):
+# An acceptance is the one suppression that leaves no trace anywhere else:
+# the boards are still polled and still refusing, and the only sign it is in
+# force is that nothing alerts. So it is printed every morning, with its
+# expiry, whether or not it is currently suppressing anything.
+acc, acc_problems = jr.accepted_refusals(tg)
+for p in acc_problems:
+    print(f"  !! _accepted is malformed - {p}")
+if not (live or problems or paced or pace_problems or acc or acc_problems):
     print("  none - every platform is polled on every run")
 for src in sorted(live):
     n = len(tg.get(src, []))
@@ -82,6 +89,11 @@ for src in sorted(live):
 # A cadence is reported whether or not THIS hour is one of its slots, because
 # "not polled right now" and "not polled at all today" look identical from
 # the outside and only one of them is fine.
+for src in sorted(acc):
+    spec = acc[src]
+    print(f"  {src} REFUSALS ACCEPTED until {spec['until']} - "
+          f"not alerting while under {spec['ceiling_per_run']}/run and "
+          f"{spec['ceiling_per_day']}/day (then it alerts again by itself)")
 cad = (tg.get(jr.PACE_KEY) or {})
 for src in sorted(k for k in cad if not k.startswith("_")):
     hours = (cad[src] or {}).get("hours") or []

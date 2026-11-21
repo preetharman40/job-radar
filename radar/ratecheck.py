@@ -48,6 +48,7 @@ outage it exists to find.
 """
 import argparse
 import collections
+import json
 import os
 import re
 import sys
@@ -56,6 +57,9 @@ from datetime import datetime, timedelta, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import job_radar as jr                                             # noqa: E402
+
+# Named here rather than read off jr so the message survives a rename.
+ACCEPT_KEY_NAME = "_accepted"
 
 # Every lane that polls boards, and the log it writes to.
 #
@@ -250,6 +254,7 @@ def scan(days, lanes=None):
     runs = collections.Counter()      # (local day, lane) -> runs
     errs = collections.Counter()      # (lane, utc stamp) -> 429s
     chals = collections.Counter()     # (lane, utc stamp) -> of those, challenges
+    plats = collections.Counter()     # ((lane, stamp), platform) -> 429s
     boards = collections.Counter()
     day_of = {}
     worst = (0, None, None)           # count, utc stamp, lane
@@ -283,9 +288,15 @@ def scan(days, lanes=None):
                 b = BOARD_RE.match(rest)
                 if b:
                     boards[b.group(1).strip()] += 1
+                    # Platform attribution, for the acceptance envelope. A
+                    # line whose board cannot be read is counted nowhere, and
+                    # main() refuses to accept a day with any such line -
+                    # "the refusals I cannot attribute" must never land in
+                    # "the refusals we agreed to ignore".
+                    plats[(cur, b.group(1).strip().split("/", 1)[0])] += 1
                 if errs[cur] > worst[0]:
                     worst = (errs[cur], cur[1], lane)
-    return runs, errs, boards, worst, day_of, chals
+    return runs, errs, boards, worst, day_of, chals, plats
 
 
 def main():
@@ -299,7 +310,7 @@ def main():
     # the no-sweeps line are printed unconditionally, because they are the two
     # things a caller that asked for silence still needs to hear.
     say = (lambda *x, **k: None) if a.quiet else print
-    runs, errs, boards, worst, day_of, chals = scan(a.days)
+    runs, errs, boards, worst, day_of, chals, plats = scan(a.days)
     if not runs:
         print(f"  no sweeps logged in the last {a.days} days")
         return 2
@@ -351,7 +362,60 @@ def main():
                                           datetime.now(timezone.utc))
     held = bool(bad and quiet and not still_hot)
 
-    if held:
+    # --- the acceptance envelope -------------------------------------------
+    # A refusal that is understood, permanent and not ours to fix should not
+    # page somebody every six hours for a week. It should also not be able to
+    # hide anything else, so acceptance is granted only when EVERY one of
+    # today's refusals belongs to an accepted platform and sits inside that
+    # platform's measured ceilings. See accepted_refusals in job_radar.
+    day_429 = sum(v for k, v in errs.items() if day_of.get(k, "") == today)
+    day_chal = sum(v for k, v in chals.items() if day_of.get(k, "") == today)
+    plat_day, plat_run = collections.Counter(), {}
+    for (run, plat), n in plats.items():
+        if day_of.get(run, "") != today:
+            continue
+        plat_day[plat] += n
+        plat_run[plat] = max(plat_run.get(plat, 0), n)
+    unattributed = day_429 - sum(plat_day.values())
+
+    accepted, acc_problems = {}, []
+    if bad and not held:
+        try:
+            accepted, acc_problems = jr.accepted_refusals(
+                json.load(open(jr.TARGETS)))
+        except Exception as e:                       # unreadable config
+            acc_problems = [f"cannot read {jr.TARGETS}: {type(e).__name__}"]
+    over = []
+    for plat, n in sorted(plat_day.items()):
+        spec = accepted.get(plat)
+        if not spec:
+            over.append(f"{plat} is not accepted ({n} today)")
+        elif plat_run.get(plat, 0) > spec["ceiling_per_run"]:
+            over.append(f"{plat} worst run {plat_run[plat]} is over its "
+                        f"ceiling of {spec['ceiling_per_run']}")
+        elif n > spec["ceiling_per_day"]:
+            over.append(f"{plat} total {n} is over its daily ceiling of "
+                        f"{spec['ceiling_per_day']}")
+    if unattributed:
+        over.append(f"{unattributed} refusals could not be attributed to a "
+                    f"platform")
+    accept_held = bool(bad and not held and accepted and not over)
+    for p in acc_problems:
+        print(f"  !! {ACCEPT_KEY_NAME} is malformed - {p}")
+
+    if accept_held:
+        spec = accepted[max(plat_day, key=plat_day.get)] if plat_day else {}
+        inside = ", ".join(
+            f"{plat} worst run {plat_run.get(plat, 0)}/"
+            f"{accepted[plat]['ceiling_per_run']}, day {plat_day[plat]}/"
+            f"{accepted[plat]['ceiling_per_day']}"
+            for plat in sorted(plat_day))
+        print(f"\n  -- accepted: {day_429} refusals on {today}"
+              f"{f' ({day_chal} bot-challenged)' if day_chal else ''}, "
+              f"all from accepted platforms and inside their ceilings "
+              f"[{inside}] - not alerting until "
+              f"{spec.get('until', '?')}")
+    elif held:
         detail = ", ".join(f"{ln} quiet for {n} runs / {m}m"
                            for ln, (n, m) in sorted(quiet.items()))
         # Printed even under --quiet, like the !! line, because it is the
@@ -406,12 +470,17 @@ def main():
                 print("  (no ntfy topic configured)")
         if still_hot:
             say(f"  lanes not recovered: {', '.join(still_hot)}")
+        # Why the acceptance did NOT apply. Printed with the alert, because
+        # an envelope that has been exceeded is the most interesting thing on
+        # the page: it means the accepted condition has changed size.
+        if accepted and over:
+            print("  !! outside the accepted envelope: " + "; ".join(over))
     else:
         say(f"\n  OK - no run exceeded {PER_SWEEP_ALERT} rate-limit errors "
               f"and no lane exceeded {PER_DAY_ALERT} in a day")
     # The whole point. A caller that cannot see stdout - cronwrap, selftest,
     # the watchdog, morning_check - learns the verdict from here or not at all.
-    return 1 if (bad and not held) else 0
+    return 1 if (bad and not held and not accept_held) else 0
 
 
 if __name__ == "__main__":

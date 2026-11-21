@@ -593,6 +593,55 @@ def _boards():
     return not problems, f"targets {nt}, fast {nf}" if not problems else "; ".join(problems)
 
 
+@check(3, "any accepted refusals are bounded and justified")
+def _accepted():
+    """The one suppression whose failure mode is silence.
+
+    A pause and a cadence stop or reduce polling, and their cost shows up as
+    a gap in a footer. An acceptance keeps polling, keeps being refused, and
+    agrees not to say so - so a wrong one is invisible by construction. Four
+    things fail:
+
+      * a malformed entry, which means NOT accepted, so the alert fires while
+        the config claims it is handled.
+      * an expiry more than MAX_ACCEPT_DAYS out. The design rests on coming
+        back loudly whether or not anyone remembers to review it.
+      * a ceiling of 0 or a missing one. An accepted condition is accepted at
+        its measured size; without a ceiling a refusal rate that triples is
+        still "expected".
+      * a `why` too short to be a reason. The next reader is the person
+        deciding whether this is still true.
+    """
+    MAX_ACCEPT_DAYS = 30
+    MIN_WHY = 60
+    import datetime as _dt
+    sys.path.insert(0, HERE)
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    live, problems = jr.accepted_refusals(t)
+    raw = {k: v for k, v in (t.get(jr.ACCEPT_KEY) or {}).items()
+           if not k.startswith("_")}
+    now = _dt.datetime.now(_dt.timezone.utc)
+    for src, spec in sorted(live.items()):
+        when = _dt.datetime.fromisoformat(spec["until"].replace("Z", "+00:00"))
+        days = (when - now).total_seconds() / 86400.0
+        if days > MAX_ACCEPT_DAYS:
+            problems.append(f"{src} accepted {days:.0f} days out, over the "
+                            f"{MAX_ACCEPT_DAYS}-day ceiling")
+        if len(str(spec.get("why", ""))) < MIN_WHY:
+            problems.append(f"{src}: why is {len(str(spec.get('why','')))} "
+                            f"chars, needs {MIN_WHY}")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not raw:
+        return True, "nothing accepted"
+    return True, "; ".join(
+        f"{src} until {spec['until'][:10]} "
+        f"(<={spec['ceiling_per_run']}/run, <={spec['ceiling_per_day']}/day)"
+        for src, spec in sorted(live.items()))[:140] or \
+        "entries present but none in force"
+
+
 @check(3, "any platform cadence is well-formed and leaves coverage")
 def _cadence():
     """A reduced cadence is a deliberate suppression too, so same contract.
@@ -882,11 +931,13 @@ def _not_throttled():
     rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
                  "--days", "2", "--quiet", timeout=120)
     if rc == 0:
-        # rc=0 also covers "throttled earlier today, quiet now" - a pass, but
-        # not the same fact, so the detail says which one it was rather than
-        # printing "no lane over its threshold" about a day with 950 429s.
+        # rc=0 covers three different days now: nothing happened, a throttle
+        # happened and stopped, or the refusals are an accepted condition
+        # inside its ceilings. All three pass; the detail says which, rather
+        # than printing "no lane over its threshold" about a day with 4,439
+        # refusals in it. Any "-- " line ratecheck prints is that explanation.
         held = next((ln.strip() for ln in out.splitlines()
-                     if "-- recovered:" in ln), None)
+                     if ln.strip().startswith("--")), None)
         return True, (held[:140] if held
                       else "no lane over its 429 threshold in 2 days")
     if rc == 1:

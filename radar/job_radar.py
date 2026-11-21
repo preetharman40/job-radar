@@ -79,7 +79,7 @@ __all__ = [
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
     "atomic_write", "PAUSE_KEY", "paused_sources", "PACE_KEY",
-    "paced_sources",
+    "paced_sources", "ACCEPT_KEY", "accepted_refusals",
     "notify", "ntfy_topic",
 ]
 
@@ -905,6 +905,85 @@ class FileLock:
 # and nothing can be forgotten. Until then every layer that can speak says so
 # - the sweep footer, board_health, morning_check and selftest - because a
 # suppression nobody can see is indistinguishable from a bug.
+ACCEPT_KEY = "_accepted"
+
+
+def accepted_refusals(tg, now=None):
+    """-> ({platform: spec} whose refusals are accepted, [complaint, ...])
+
+    The third kind of deliberate suppression, and the most dangerous one, so
+    it is the most constrained.
+
+    A pause stops polling. A cadence polls less. This one changes neither: we
+    keep polling, the boards keep refusing, and we agree not to be told about
+    it. That is the right answer when a refusal is understood, permanent and
+    not ours to fix - Cloudflare serves a bot challenge on 41 of 50 Workday
+    tenants, and no setting on this side clears it - but it is also exactly
+    how a monitor goes quietly deaf. So an acceptance must:
+
+      * name an expiry, and stop applying the moment it passes. The condition
+        comes back loudly in a week whether or not anyone remembered to
+        review it. This is the whole reason it is config and not a code
+        change.
+      * carry a ceiling per run and per day. An accepted condition is
+        accepted at its MEASURED size; a refusal rate that doubles is a new
+        fact and has to get through.
+      * say why, in the file, next to the entry.
+
+    Anything missing, malformed or expired means NOT accepted, which means
+    the alert fires. Every other suppression in here fails toward noise and
+    this one fails hardest, because the cost of a wrong pause is a gap in
+    coverage you can see in the footer, and the cost of a wrong acceptance is
+    silence.
+    """
+    raw = tg.get(ACCEPT_KEY) or {}
+    now = now or datetime.now(timezone.utc)
+    live, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{ACCEPT_KEY} must be an object of platform -> spec, got "
+                    f"{type(raw).__name__} - accepting nothing"]
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_"):
+            continue
+        if not isinstance(spec, dict):
+            problems.append(f"{src}: spec must be an object, got "
+                            f"{type(spec).__name__} - NOT accepted")
+            continue
+        missing = [k for k in ("until", "why", "ceiling_per_run",
+                               "ceiling_per_day") if k not in spec]
+        if missing:
+            problems.append(f"{src}: spec is missing {', '.join(missing)} "
+                            f"- NOT accepted")
+            continue
+        bad = [k for k in ("ceiling_per_run", "ceiling_per_day")
+               if not isinstance(spec[k], int) or isinstance(spec[k], bool)
+               or spec[k] < 1]
+        if bad:
+            problems.append(f"{src}: {', '.join(bad)} must be a positive "
+                            f"integer - NOT accepted")
+            continue
+        if not isinstance(spec["until"], str):
+            problems.append(f"{src}: until must be an ISO timestamp string "
+                            f"- NOT accepted")
+            continue
+        try:
+            when = datetime.fromisoformat(spec["until"].replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"{src}: cannot read until {spec['until']!r} "
+                            f"- NOT accepted")
+            continue
+        if when.tzinfo is None:
+            problems.append(f"{src}: until {spec['until']!r} has no timezone "
+                            f"- NOT accepted, add Z or an offset")
+            continue
+        if when <= now:
+            # Not a complaint: an expiry doing its job is the design working,
+            # and the alert it un-suppresses is the report.
+            continue
+        live[src] = spec
+    return live, problems
+
+
 PACE_KEY = "_cadence"
 
 
