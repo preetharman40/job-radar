@@ -3682,13 +3682,31 @@ class TestPausedSources(unittest.TestCase):
         self.assertIn('"PAUSE_KEY"', declared)
 
 
-class TestWorkdayPauseIsWiredUp(unittest.TestCase):
+class TestPlatformPauseIsWiredUp(unittest.TestCase):
     """The helper being correct is not the same as the lanes honouring it.
 
     Each of these pins one call site, because a pause that only one lane
     respects is worse than none: the sweep stops polling while board_health
     keeps hammering the same host and walking its error counter toward an
     alert about boards nobody is polling.
+
+    Two tests used to live here that asserted the LIVE config had Workday
+    paused, written to fail the moment the pause lifted so that taking them
+    out would be a decision rather than a line quietly rotting. They did
+    their job: the pause expired by itself at 2026-11-20T13:30Z and the suite
+    went red on the 21st. They are gone, and the pause machinery stays, both
+    because it will be needed again and because what the pause MEASURED is
+    worth keeping:
+
+        Nov 19  26 runs      0 429s   (paused)
+        Nov 20  26 runs  10,856 429s  (pause expired 13:30Z)
+
+    The refusals came back on the first run, at the same rate. So the block
+    is not a volume bucket that refills with time - probing on 2026-11-21
+    found `cf-mitigated: challenge` on a single isolated request, i.e. a
+    Cloudflare bot challenge delivered as a 429, which no amount of pacing or
+    waiting will clear. A pause was the right instrument for a throttle and
+    is the wrong one for this.
     """
 
     @classmethod
@@ -3696,18 +3714,21 @@ class TestWorkdayPauseIsWiredUp(unittest.TestCase):
         with open(os.path.join(HERE, "targets.json")) as fh:
             cls.tg = json.load(fh)
 
-    def test_workday_is_paused_right_now(self):
-        """Remove this test when the pause is lifted - deliberately, so the
-        removal is a decision someone makes rather than a line that rots."""
+    def test_nothing_is_paused_by_accident(self):
+        """Not "nothing is paused" - a pause is legitimate. But it must be
+        well-formed, because a malformed one polls instead of pausing and the
+        only sign is a complaint nobody reads."""
         live, probs = jr.paused_sources(self.tg)
-        self.assertEqual(probs, [])
-        self.assertIn("workday", live)
+        self.assertEqual(probs, [], f"_paused is malformed: {probs}")
 
-    def test_the_pause_is_48h_not_indefinite(self):
+    def test_any_live_pause_is_time_boxed(self):
+        """Whatever is paused, it expires on its own. An indefinite pause is
+        a deletion wearing the costume of a pause."""
         live, _ = jr.paused_sources(self.tg)
-        when = datetime.fromisoformat(live["workday"].replace("Z", "+00:00"))
-        days = (when - datetime.now(timezone.utc)).total_seconds() / 86400.0
-        self.assertLess(days, 14, "a pause this long is a deletion in disguise")
+        for src, until in live.items():
+            when = datetime.fromisoformat(until.replace("Z", "+00:00"))
+            days = (when - datetime.now(timezone.utc)).total_seconds() / 86400.0
+            self.assertLess(days, 14, f"{src} paused {days:.0f} days out")
 
     def test_the_boards_are_still_in_targets(self):
         """A pause must not be implemented by deleting the board list - the
