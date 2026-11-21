@@ -21,13 +21,15 @@ import gzip
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from html import unescape as html_unescape
 from datetime import datetime, timezone
 
 
-__all__ = ["UA", "TAG", "BoardGone", "days_ago", "drop_scripts", "get_text",
-           "job", "long_date", "req", "strip_html"]
+__all__ = ["UA", "TAG", "BoardGone", "CF_MITIGATED", "RETRYABLE_4XX",
+           "days_ago", "drop_scripts", "get_text", "job", "long_date",
+           "req", "retryable", "strip_html"]
 
 
 class BoardGone(Exception):
@@ -76,9 +78,50 @@ class _Redirect308(urllib.request.HTTPRedirectHandler):
 urllib.request.install_opener(urllib.request.build_opener(_Redirect308))
 
 
+# A 4xx is the server telling us the REQUEST is wrong, so sending it again
+# unchanged a second later cannot do anything but add load. 408 and 425 are
+# the two exceptions in the range: both explicitly mean "try again".
+#
+# This mattered more than it looks. Until 2026-11-21 req() retried every
+# exception, 429 included, which meant each refused Workday query cost three
+# refused requests rather than one. On 2026-11-21 the daily lane logged 4,081
+# 429s - about 12,000 actual requests into a wall - and the retries were
+# measurably futile: three sequential attempts against RBC, spaced exactly as
+# this function spaces them, returned `cf-mitigated: challenge` all three
+# times, while Alberta Energy Regulator answered 200 all three times. The
+# outcome is decided by the tenant, not by trying again.
+#
+# The cost of not retrying is one run's data for that board, and the next
+# sweep is the retry. 5xx and transport errors still retry, which is what
+# this function was written for: at 1,370 concurrent tasks a single blip
+# would otherwise silently drop a whole board.
+RETRYABLE_4XX = frozenset({408, 425})
+
+# Cloudflare names its own mitigation in this header. `challenge` means a bot
+# challenge was served - a thing a non-browser client cannot pass and must not
+# try to - and Cloudflare delivers it with status 429, which is why six days
+# of "rate limiting" read as a throttle. The distinction is not cosmetic: a
+# throttle is answered by slowing down, and a challenge is not answered at all.
+CF_MITIGATED = "cf-mitigated"
+
+
+def retryable(e):
+    """Is sending this exact request again likely to do anything but harm?"""
+    code = getattr(e, "code", None)
+    if isinstance(code, int) and 400 <= code < 500:
+        return code in RETRYABLE_4XX
+    return True
+
+
 def req(url, data=None, timeout=25, retries=2):
     """Retry on transport failures - at 400+ concurrent tasks a single blip
-    would otherwise silently drop a whole board from the results."""
+    would otherwise silently drop a whole board from the results.
+
+    A 4xx is not retried (see RETRYABLE_4XX), and a response carrying
+    Cloudflare's cf-mitigated header is re-raised with that header in the
+    message, so the log line records WHY we were refused instead of leaving
+    every reader to assume a rate limit.
+    """
     last = None
     for attempt in range(retries + 1):
         try:
@@ -87,10 +130,29 @@ def req(url, data=None, timeout=25, retries=2):
                 headers=UA, method="POST" if data is not None else "GET")
             with urllib.request.urlopen(r, timeout=timeout) as f:
                 return json.loads(f.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            # Build the enriched error BEFORE deciding to retry, so the
+            # evidence survives either path.
+            mit = None
+            try:
+                mit = e.headers.get(CF_MITIGATED)
+            except Exception:
+                pass
+            if mit:
+                e = urllib.error.HTTPError(
+                    e.url, e.code, f"{e.reason} ({CF_MITIGATED}: {mit})",
+                    e.headers, None)
+            last = e
+            if attempt < retries and retryable(e):
+                time.sleep(1.0 * (attempt + 1))
+            else:
+                break
         except Exception as e:
             last = e
             if attempt < retries:
                 time.sleep(1.0 * (attempt + 1))
+            else:
+                break
     raise last
 
 

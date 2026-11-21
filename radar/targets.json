@@ -10,8 +10,24 @@
   "_workable_note": "Workable: GET apply.workable.com/api/v1/widget/accounts/{account}?details=true - public, no auth, ships full descriptions and a real published_on date, so no hydrate needed. The account name is the path segment on workable.com/{account}/, usually visible in the embed on the company's own careers page.",
   "_html_note": "Last-resort generic scraper for careers sites that render jobs server-side but run no recognisable ATS. Config-driven: url + link_re + default_location. Fragile by nature - a site redesign breaks it, which is what discover.py --verify is for.",
   "_paused": {
-    "_note": "platform -> ISO-8601 UTC instant to resume at. Skipped until then, polled normally after, no action needed to resume. Workday paused 2026-11-18 after Cloudflare refused every request since 11-15: the fast lane had already been removed (0 429s in 7 runs) while the 30-minute lane still sent ~12,000 refused requests a day. See paused_sources in job_radar.py.",
-    "workday": "2026-11-20T13:30:00Z"
+    "_note": "platform -> ISO-8601 UTC instant to resume at. Skipped until then, polled normally after, no action needed to resume. Nothing is paused right now. Workday was paused 2026-11-18 to 11-20 and the refusals returned on the first run after it expired, 10,856 of them, which is how we learned this is not a throttle waiting out a bucket - see _cadence below. A malformed entry here POLLS and complains; it never silently blinds a platform. See paused_sources in job_radar.py.",
+    "_example": "\"workday\": \"2026-11-20T13:30:00Z\""
+  },
+  "_accepted": {
+    "_note": "platform -> {until, why, ceiling_per_run, ceiling_per_day}. We keep polling and the boards keep refusing; we agree not to be paged about it UNTIL the expiry, and only while the refusals stay inside the measured ceilings. Anything missing, malformed or expired means NOT accepted, i.e. the alert fires. This is the one suppression whose failure mode is silence, so it is the most constrained: see accepted_refusals in job_radar.py.",
+    "workday": {
+      "until": "2026-11-28T13:00:00Z",
+      "why": "Cloudflare serves a bot challenge (cf-mitigated: challenge) with status 429 on 41 of 50 tenants. Proven not to be a throttle: a single isolated request with no concurrency is challenged, and 3 sequential attempts against RBC were challenged 3 times while Alberta Energy Regulator answered 200 three times. Nothing on this side clears it and passing it would mean forging a browser. Footprint already cut 69% by _cadence and 3x by not retrying 4xx. Decision 2026-11-21: live with the reduced coverage - 79% of Workday's 219 digest jobs come from these wd3 tenants (TD 38, RBC 26, BMO 22), so dropping them would cost the most productive employers in the radar. Review when this expires.",
+      "ceiling_per_run": 500,
+      "ceiling_per_day": 5000
+    }
+  },
+  "_cadence": {
+    "_note": "platform -> {\"hours\": [local hours]}. The platform is polled only on runs that fall in those hours and skipped on every other run, which the sweep footer says out loud. A malformed entry polls every run and complains. Hour granularity: a lane that runs twice in an hour polls twice. See paced_sources in job_radar.py.",
+    "workday": {
+      "hours": [7, 11, 15, 19],
+      "_why": "50 enterprise tenants x 13 search terms = 650 queries per run, and the daily lane runs 26 times a day: 16,900 queries a day at RBC, TD, BMO, CIBC, Manulife and 45 others for one person's job search. Disproportionate however they answer it, and most of it buys nothing - an enterprise req lives for weeks, so asking every 30 minutes finds the same posting 26 times. At :07 and :37 these four hours are 8 polls a day, 5,200 queries, a 69% cut. Separately, Cloudflare serves a bot challenge (cf-mitigated: challenge, delivered as HTTP 429) on most of these tenants and no cadence fixes that - this is about our footprint, not about getting through."
+    }
   },
   "greenhouse": [
     "10alabs",
