@@ -599,7 +599,7 @@ def _accepted():
 
     A pause and a cadence stop or reduce polling, and their cost shows up as
     a gap in a footer. An acceptance keeps polling, keeps being refused, and
-    agrees not to say so - so a wrong one is invisible by construction. Four
+    agrees not to say so - so a wrong one is invisible by construction. Five
     things fail:
 
       * a malformed entry, which means NOT accepted, so the alert fires while
@@ -611,9 +611,25 @@ def _accepted():
         still "expected".
       * a `why` too short to be a reason. The next reader is the person
         deciding whether this is still true.
+      * a ceiling BELOW the worst case of the condition being accepted, which
+        is the one that actually bit. See the arithmetic below.
     """
     MAX_ACCEPT_DAYS = 30
     MIN_WHY = 60
+    # The daily lane fires twice an hour, at :07 and :37, so a platform on a
+    # _cadence of N hours is polled 2N times a day, not N. Getting this wrong
+    # is half of how the first ceilings came out too low.
+    RUNS_PER_HOUR = 2
+    # Requests per board per run. One, except where an adapter fans a board out
+    # across search terms - Workday queries each tenant once per WD_QUERIES
+    # entry, so its worst case is boards x terms. Imported rather than
+    # hardcoded so adding a 14th search term moves the ceiling check with it.
+    fanout = {}
+    try:
+        from adapters.workday import WD_QUERIES
+        fanout["workday"] = len(WD_QUERIES)
+    except Exception:
+        pass
     import datetime as _dt
     sys.path.insert(0, HERE)
     import job_radar as jr
@@ -631,13 +647,36 @@ def _accepted():
         if len(str(spec.get("why", ""))) < MIN_WHY:
             problems.append(f"{src}: why is {len(str(spec.get('why','')))} "
                             f"chars, needs {MIN_WHY}")
+        # The fifth failure mode, and the one that was live on 2026-11-22: a
+        # ceiling sized from an OBSERVED day rather than from the arithmetic.
+        # An observed day is the lucky case - some queries get through - so
+        # Workday's measured worst run of 467 looked comfortable under a 500
+        # ceiling while the real worst case, every tenant challenged on every
+        # query, is 50 x 13 = 650. A day like that would breach the envelope
+        # and fire exactly the alert this entry exists to suppress, which is
+        # worse than having no envelope: it would read as an escalation.
+        # Sized from config, so the ceiling cannot silently fall behind the
+        # board list it is meant to cover.
+        worst_run = len(t.get(src) or []) * fanout.get(src, 1)
+        if worst_run and spec["ceiling_per_run"] < worst_run:
+            problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
+                            f"is under the {worst_run} of a fully refused run")
+        hours = ((t.get(jr.PACE_KEY) or {}).get(src) or {}).get("hours")
+        polls = (len(hours) * RUNS_PER_HOUR
+                 if isinstance(hours, list) and hours else None)
+        worst_day = worst_run * polls if polls else 0
+        if worst_day and spec["ceiling_per_day"] < worst_day:
+            problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
+                            f"is under the {worst_day} of a fully refused day "
+                            f"({polls} polls)")
     if problems:
         return False, "; ".join(problems)[:140]
     if not raw:
         return True, "nothing accepted"
     return True, "; ".join(
-        f"{src} until {spec['until'][:10]} "
-        f"(<={spec['ceiling_per_run']}/run, <={spec['ceiling_per_day']}/day)"
+        f"{src} until {spec['until'][:10]} (run "
+        f"{spec['ceiling_per_run']}>={len(t.get(src) or []) * fanout.get(src, 1)}"
+        f", day {spec['ceiling_per_day']})"
         for src, spec in sorted(live.items()))[:140] or \
         "entries present but none in force"
 
@@ -676,7 +715,8 @@ def _cadence():
     if not paced:
         return True, "nothing paced"
     return True, "; ".join(
-        f"{src} polls {len(spec['hours'])}x/day ({len(t.get(src, []))} boards)"
+        f"{src} polls in {len(spec['hours'])} hours/day "
+        f"({len(t.get(src, []))} boards)"
         for src, spec in sorted(paced.items()))[:140]
 
 

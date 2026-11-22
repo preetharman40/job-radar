@@ -100,7 +100,7 @@ for src in sorted(k for k in cad if not k.startswith("_")):
     n = len(tg.get(src, []))
     state = paced.get(src)
     print(f"  {src} REDUCED CADENCE - {n} boards, "
-          f"{len(hours)} polls/day at "
+          f"{len(hours)} hours/day at "
           f"{', '.join('%02d:00' % h for h in sorted(hours))}"
           f"{' - skipped this hour' if state else ' - polling this hour'}")
 EOJ

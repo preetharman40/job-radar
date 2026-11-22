@@ -4842,5 +4842,104 @@ class TestAcceptanceCannotGoDeaf(unittest.TestCase):
         self.assertIn("cf-mitigated", live["workday"]["why"])
 
 
+class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
+    """An accepted condition has to be accepted at its ARITHMETIC size.
+
+    The acceptance envelope went live on 2026-11-21 with ceilings taken from
+    the worst day then on record: 500 per run against a measured 467, 5,000
+    per day against a measured ~4,400. Both were under the real worst case,
+    because an observed day is the LUCKY case - the Cloudflare challenge is
+    per request, so some queries get through and the refusal count lands
+    below the fan-out rather than at it.
+
+    The fan-out is knowable exactly: Workday queries each tenant once per
+    WD_QUERIES term, so a run in which every tenant is challenged on every
+    term is 50 x 13 = 650, and the daily lane fires at :07 AND :37, so four
+    cadence hours are eight polls - 5,200 in a day. A day like that was
+    always possible and would have breached both ceilings, firing exactly the
+    alert the entry exists to suppress. That is worse than having no
+    envelope: a breach is supposed to mean the condition ESCALATED, and this
+    one would have meant only that today was unlucky.
+
+    These tests assert the property on the live config rather than the
+    wording in selftest.py, so they fail on the numbers that shipped.
+    """
+
+    RUNS_PER_HOUR = 2       # the daily lane fires at :07 and :37
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            cls.tg = json.load(fh)
+        from adapters.workday import WD_QUERIES
+        cls.terms = len(WD_QUERIES)
+
+    def worst_run(self, src):
+        fan = self.terms if src == "workday" else 1
+        return len(self.tg.get(src) or []) * fan
+
+    def test_a_fully_refused_run_is_inside_the_per_run_ceiling(self):
+        live, _ = jr.accepted_refusals(self.tg)
+        self.assertTrue(live, "nothing accepted, so nothing to bound")
+        for src, spec in live.items():
+            worst = self.worst_run(src)
+            self.assertGreaterEqual(
+                spec["ceiling_per_run"], worst,
+                f"{src}: every board refused on every query is {worst} in one "
+                f"run, over the {spec['ceiling_per_run']} ceiling - the known "
+                f"condition would fire the alert it is meant to suppress")
+
+    def test_a_fully_refused_day_is_inside_the_per_day_ceiling(self):
+        live, _ = jr.accepted_refusals(self.tg)
+        paced = self.tg.get(jr.PACE_KEY) or {}
+        for src, spec in live.items():
+            hours = (paced.get(src) or {}).get("hours")
+            if not isinstance(hours, list) or not hours:
+                continue
+            polls = len(hours) * self.RUNS_PER_HOUR
+            worst = self.worst_run(src) * polls
+            self.assertGreaterEqual(
+                spec["ceiling_per_day"], worst,
+                f"{src}: {len(hours)} cadence hours is {polls} polls, not "
+                f"{len(hours)} - a fully refused day is {worst}, over the "
+                f"{spec['ceiling_per_day']} ceiling")
+
+    def test_the_ceilings_are_not_so_loose_they_stop_meaning_anything(self):
+        """A ceiling has to be a tripwire, not a formality. Above the worst
+        case it must still be close enough to it that one more tenant, or one
+        more search term, is what trips it - not a tenfold change."""
+        live, _ = jr.accepted_refusals(self.tg)
+        for src, spec in live.items():
+            worst = self.worst_run(src)
+            if not worst:
+                continue
+            self.assertLess(
+                spec["ceiling_per_run"], worst * 2,
+                f"{src}: a per-run ceiling at more than twice the worst case "
+                f"cannot detect an escalation")
+
+    def test_selftest_checks_this_on_every_run_not_just_here(self):
+        """The property belongs on the live config at every invocation. This
+        test only proves the numbers are right TODAY; selftest is what keeps
+        them right when a tenant or a search term is added."""
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn("ceiling_per_run", st)
+        self.assertIn("RUNS_PER_HOUR", st)
+        self.assertIn("WD_QUERIES", st)
+        self.assertIn("is under the", st)
+
+    def test_the_two_runs_an_hour_fact_is_written_down(self):
+        """Reading four cadence hours as four polls is half of how the first
+        ceilings came out low. The :07/:37 schedule is the reason, and it
+        lives in cron, so the places that do the arithmetic say so."""
+        for name in ("selftest.py", "targets.json"):
+            with open(os.path.join(HERE, name)) as fh:
+                body = fh.read()
+            self.assertIn(":37", body, f"{name} does the arithmetic without "
+                                       f"recording why a cadence hour is two "
+                                       f"polls")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
