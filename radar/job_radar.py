@@ -24,6 +24,7 @@ No third-party dependencies. Python 3.8+.
 """
 
 import argparse
+import collections
 import concurrent.futures as cf
 import json
 import os
@@ -50,8 +51,8 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import adapters                                                   # noqa: E402
-from adapters import ADAPTERS, WD_TRUNCATED                       # noqa: E402
-from fetchcore import days_ago                                     # noqa: E402
+from adapters import ADAPTERS, WD_READS, WD_TRUNCATED             # noqa: E402
+from fetchcore import CF_MITIGATED, days_ago                       # noqa: E402
 
 # What the rest of the radar may read off this module. Everything here is
 # this file's own: paths, the classifier, the scorer, the tracker, the locks
@@ -2067,8 +2068,37 @@ def main():
                      "being polled every run:**"] + \
              [f"- ⚠️ {p}" for p in pace_problems]
     if errors:
-        L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
-             [f"- {e}" for e in errors]
+        # A bot challenge and a dead token are the same string to the eye -
+        # "HTTPError" - and they need OPPOSITE remedies. board_health has
+        # split them since 2026-11-21; this footer had not, so every
+        # challenged Workday tenant was being filed under "dead boards" with
+        # an instruction to re-point or prune it. Following that advice would
+        # have deleted 40-odd working boards.
+        challenged = [e for e in errors if CF_MITIGATED in e]
+        dead = [e for e in errors if CF_MITIGATED not in e]
+        if dead:
+            L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
+                 [f"- {e}" for e in dead]
+        if challenged:
+            L += ["---", f"**{len(challenged)} boards served a BOT CHALLENGE "
+                         f"(`{CF_MITIGATED}`) — the tokens are "
+                         f"fine. Do NOT prune and do NOT re-pace; pacing "
+                         f"cannot clear a challenge:**"] + \
+                 [f"- {e}" for e in challenged]
+    if WD_READS:
+        # How each Workday tenant was read. Worth a line in every footer
+        # because the choice is made per tenant from what the tenant says at
+        # request time - whether the full board fits, whether it answers at
+        # all - so it cannot be read off the config, and a quiet slide from
+        # "full" back to "keywords" across the board is the signature of the
+        # Cloudflare challenge spreading.
+        full = sorted(n for n, how, _ in WD_READS if how == "full")
+        fell = sorted((n, why) for n, how, why in WD_READS if how != "full")
+        L += ["---", f"**Workday: {len(full)} of {len(WD_READS)} tenants read "
+                     f"in full, {len(fell)} fell back to keyword terms.**"]
+        if fell:
+            why_counts = collections.Counter(w for _, w in fell)
+            L += [f"- {n}× {w}" for w, n in why_counts.most_common()]
     if WD_TRUNCATED:
         L += ["---", "**Workday queries truncated — postings were not read. "
                      "Give the target a higher `max_pages` if the term is "

@@ -819,13 +819,22 @@ class TestAdaptersContract(unittest.TestCase):
         self.assertEqual(adapters.expand("greenhouse", {"t": 1}), [{"t": 1}])
         self.assertEqual(adapters.expand("not-a-platform", {"t": 1}), [{"t": 1}])
 
-    def test_expand_fans_workday_out_per_keyword(self):
-        """Workday has no 'all IT jobs' view, so the board is swept once per
-        search term."""
+    def test_expand_gives_workday_one_task_per_tenant(self):
+        """Workday used to be swept once per search term, 13 tasks a tenant.
+        It now reads the whole Canadian list in one empty query, so a tenant
+        is one task again - and fetch_workday decides per tenant whether that
+        read is possible, which expand cannot know."""
         out = adapters.expand("workday", {"t": 1})
-        self.assertEqual(len(out), 13)
-        self.assertEqual({q["_query"] for q in out}, set(adapters.platform(
-            "workday").WD_QUERIES))
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["_query"], "")
+        self.assertEqual(out[0]["t"], 1)
+
+    def test_the_keyword_terms_are_still_there_as_the_fallback(self):
+        """Deleting them would drop the only read that works on a challenged
+        tenant, and the only bounded read on a tenant with no country facet."""
+        W = adapters.platform("workday")
+        self.assertEqual(len(W.WD_QUERIES), 13)
+        self.assertEqual(W.WD_WORST_REQUESTS_PER_BOARD, 1 + len(W.WD_QUERIES))
 
     def test_expand_reads_taleo_queries_off_the_target(self):
         """Taleo facets are per-employer, so the queries live in the target.
@@ -4871,8 +4880,8 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
     def setUpClass(cls):
         with open(os.path.join(HERE, "targets.json")) as fh:
             cls.tg = json.load(fh)
-        from adapters.workday import WD_QUERIES
-        cls.terms = len(WD_QUERIES)
+        from adapters.workday import WD_WORST_REQUESTS_PER_BOARD
+        cls.terms = WD_WORST_REQUESTS_PER_BOARD
 
     def worst_run(self, src):
         fan = self.terms if src == "workday" else 1
@@ -4926,7 +4935,7 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
             st = fh.read()
         self.assertIn("ceiling_per_run", st)
         self.assertIn("RUNS_PER_HOUR", st)
-        self.assertIn("WD_QUERIES", st)
+        self.assertIn("WD_WORST_REQUESTS_PER_BOARD", st)
         self.assertIn("is under the", st)
 
     def test_the_two_runs_an_hour_fact_is_written_down(self):
@@ -4939,6 +4948,367 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
             self.assertIn(":37", body, f"{name} does the arithmetic without "
                                        f"recording why a cadence hour is two "
                                        f"polls")
+
+
+class TestWorkdayReadsTheWholeBoard(unittest.TestCase):
+    """One empty query per tenant, with the two fallbacks that make it safe.
+
+    Measured 2026-11-24 on the four tenants Cloudflare does not challenge, an
+    empty searchText is a strict SUPERSET of all 13 keyword terms: UBC 123
+    jobs against 29, Desjardins 296 against 107, HOOPP 27 against 13, AIMCo 7
+    against 7, and in every case zero jobs that a keyword found and the empty
+    query missed. The keyword read was never the filter we wanted - it was a
+    workaround for paging cost that silently dropped every req whose text
+    missed all 13 terms.
+
+    Two things make it unsafe on their own, and both fall back to keywords:
+
+      * NO COUNTRY FACET. 35 of the 50 tenants have no country_facet in the
+        config, so it is detected live - and _wd_country_facet caches a
+        failure as None. Without the facet an empty query is the tenant's
+        ENTIRE GLOBAL board, which is how PwC reaches 3,859 reqs, and paging
+        has no other bound. A keyword is itself the bound.
+      * THE FULL READ WAS REFUSED. The Cloudflare challenge is per request,
+        so 13 terms are 13 independent chances where one is one. On
+        2026-11-24 RBC, TD, BMO and CIBC each got 1-4 of 13 through while
+        every single-request attempt was refused outright. Dropping to one
+        query would have turned a trickle into nothing.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.W = adapters.platform("workday")
+
+    def setUp(self):
+        self.W.WD_READS.clear()
+        self.W.WD_TRUNCATED.clear()
+        self.W._WD_FACET_CACHE.clear()
+        self._req = self.W.req
+        self.calls = []
+
+    def tearDown(self):
+        self.W.req = self._req
+        self.W.WD_READS.clear()
+        self.W._WD_FACET_CACHE.clear()
+
+    def fake(self, handler):
+        """Patch the adapter's own `req`. Not fetchcore's: the boundary check
+        forbids this file reaching through a watched module, and patching the
+        shared one would also silence every other adapter's tests."""
+        def r(url, data=None, **kw):
+            self.calls.append(dict(data or {}))
+            return handler(url, dict(data or {}))
+        self.W.req = r
+
+    TOK = {"name": "T", "tenant": "t", "cluster": "wd3", "site": "s",
+           "country_facet": "Country"}
+
+    @staticmethod
+    def page(n, total, start=0):
+        return {"total": total,
+                "jobPostings": [{"title": f"job{start+i}",
+                                 "externalPath": f"/job/Toronto/j{start+i}",
+                                 "postedOn": "Posted Today",
+                                 "locationsText": "Toronto, ON"}
+                                for i in range(n)]}
+
+    # ---- the happy path ----------------------------------------------
+
+    def test_a_facet_and_a_clean_board_means_one_empty_query(self):
+        self.fake(lambda u, d: self.page(3, 3))
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([c["searchText"] for c in self.calls], [""])
+        self.assertEqual([(n, h) for n, h, _ in self.W.WD_READS], [("T", "full")])
+
+    def test_the_full_read_pages_to_total(self):
+        def h(u, d):
+            off = d["offset"]
+            return self.page(20 if off < 40 else 5, 45, off)
+        self.fake(h)
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(rows), 45)
+        self.assertEqual([c["offset"] for c in self.calls], [0, 20, 40])
+        self.assertEqual({c["searchText"] for c in self.calls}, {""})
+
+    def test_the_full_read_applies_the_canada_facet(self):
+        self.fake(lambda u, d: self.page(1, 1))
+        self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(self.calls[0]["appliedFacets"],
+                         {"Country": [self.W.WD_CANADA]})
+
+    # ---- fallback 1: the board is too big to page --------------------
+
+    def test_a_small_board_with_no_facet_still_gets_the_full_read(self):
+        """Gating on the facet was the FIRST version of this and it was
+        wrong. 35 of the 50 tenants have no country_facet in the config, and
+        UBC is one of them - its whole 123-row board is already Canadian, so
+        gating sent it back to a 29-row keyword read for no reason. The facet
+        is an optimiser, not a gate."""
+        self.fake(lambda u, d: self.page(3, 3))
+        tok = {k: v for k, v in self.TOK.items() if k != "country_facet"}
+        rows = self.W.fetch_workday(tok)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(self.W.WD_READS[0][1], "full")
+        self.assertIn("no facet", self.W.WD_READS[0][2])
+
+    def test_a_board_bigger_than_the_cap_falls_back_to_keywords(self):
+        """The case the facet gate was reaching for, bounded properly: PwC
+        has no country facet, so an empty query is 3,859 global reqs. The
+        tenant reports that on page one, so it costs ONE request to rule
+        out."""
+        big = self.W.WD_FULL_MAX_ROWS + 1
+        self.fake(lambda u, d: self.page(20, big, d["offset"]))
+        rows = self.W.fetch_workday(dict(self.TOK))
+        paged_empty = [c for c in self.calls
+                       if c["searchText"] == "" and c["limit"] == self.W.WD_PAGE]
+        self.assertEqual(len(paged_empty), 1,
+                         "a too-big board must cost exactly one request")
+        self.assertEqual(self.W.WD_READS[0][1], "keywords")
+        self.assertIn("too big", self.W.WD_READS[0][2])
+        self.assertTrue(rows, "the keyword fallback still has to return rows")
+
+    def test_a_board_exactly_at_the_cap_is_read_in_full(self):
+        """The boundary belongs on the readable side: WD_FULL_MAX_ROWS is
+        what we are willing to page, not one less."""
+        cap = self.W.WD_FULL_MAX_ROWS
+        def h(u, d):
+            off = d["offset"]
+            return self.page(min(20, cap - off), cap, off)
+        self.fake(h)
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(rows), cap)
+        self.assertEqual(self.W.WD_READS[0][1], "full")
+
+    def test_an_explicit_max_pages_scales_the_cap_rather_than_lifting_it(self):
+        """Exempting a pinned budget from the cap was the SECOND wrong version
+        of this. PwC pins max_pages=2 and has no country facet, so an exempt
+        full read is the top 40 rows of a 3,859-req GLOBAL board ranked by
+        relevance - where 13 keyword rankings over the same 2 pages are what
+        actually surface the Canadian infra roles. The budget scales the cap,
+        so a board that does not fit its own budget goes to keywords."""
+        self.fake(lambda u, d: self.page(20, 99999, d["offset"]))
+        rows = self.W.fetch_workday({**self.TOK, "max_pages": 2})
+        self.assertEqual(self.W.WD_READS[0][1], "keywords")
+        self.assertIn("too big", self.W.WD_READS[0][2])
+        paged_empty = [c for c in self.calls
+                       if c["searchText"] == "" and c["limit"] == self.W.WD_PAGE]
+        self.assertEqual(len(paged_empty), 1)
+        self.assertTrue(rows)
+
+    def test_a_pinned_budget_that_does_fit_reads_in_full(self):
+        """The budget is a cap, not a veto: a board inside it is read whole."""
+        self.fake(lambda u, d: self.page(20, 40, d["offset"]))
+        rows = self.W.fetch_workday({**self.TOK, "max_pages": 2})
+        self.assertEqual(len(rows), 40)
+        self.assertEqual(self.W.WD_READS[0][1], "full")
+
+    def test_the_two_live_pinned_targets_both_go_to_keywords(self):
+        """CIBC (~505 reqs, pinned 15 pages = 300) and PwC (3,859 global,
+        pinned 2 pages = 40) are the only pinned targets in the live config,
+        and both exceed their own budget - so both keep the keyword read they
+        were already getting. Pinned here so a config edit that silently
+        changes how they are read has to be deliberate."""
+        with open(os.path.join(HERE, "targets.json")) as fh:
+            tg = json.load(fh)
+        pinned = {t["name"]: t["max_pages"] for t in tg["workday"]
+                  if t.get("max_pages")}
+        self.assertEqual(pinned, {"CIBC": 15, "PwC Canada": 2})
+
+    # ---- fallback 2: the full read was refused ------------------------
+
+    def _refuse_empty(self, code):
+        def h(u, d):
+            if d["searchText"] == "":
+                raise _Err(code)
+            return self.page(1, 1)
+        return h
+
+    def test_a_429_on_the_full_read_falls_back_to_keywords(self):
+        self.fake(self._refuse_empty(429))
+        rows = self.W.fetch_workday(dict(self.TOK))
+        sent = [c["searchText"] for c in self.calls]
+        self.assertEqual(sent[0], "")
+        self.assertEqual(sorted(set(sent[1:])), sorted(self.W.WD_QUERIES))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(self.W.WD_READS[0][1], "keywords")
+        self.assertIn("429", self.W.WD_READS[0][2])
+
+    def test_a_403_on_the_full_read_also_falls_back(self):
+        self.fake(self._refuse_empty(403))
+        self.assertEqual(len(self.W.fetch_workday(dict(self.TOK))), 1)
+
+    def test_any_other_error_is_raised_not_papered_over(self):
+        """A 404 is a dead token and board_health has to see it. Retrying it
+        as 13 keyword queries would turn one honest error into 13 and report
+        the board as merely empty."""
+        self.fake(self._refuse_empty(404))
+        with self.assertRaises(Exception) as cm:
+            self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(getattr(cm.exception, "code", None), 404)
+        self.assertEqual([c["searchText"] for c in self.calls], [""])
+
+    def test_every_term_refused_raises_rather_than_reporting_empty(self):
+        """A refused board and an empty board need opposite remedies, and
+        '0 jobs' is the signature of a dead token - board_health alerts on
+        it. So a total refusal must surface as an error."""
+        def h(u, d):
+            raise _Err(429)
+        self.fake(h)
+        with self.assertRaises(Exception) as cm:
+            self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(getattr(cm.exception, "code", None), 429)
+
+    def test_a_partial_keyword_refusal_keeps_what_got_through(self):
+        """The lottery this fallback exists for: on 2026-11-24 RBC got 2 of
+        13 terms through. Those 2 are the whole point."""
+        lucky = self.W.WD_QUERIES[3]
+        def h(u, d):
+            q = d["searchText"]
+            if q == "" or q != lucky:
+                raise _Err(429)
+            return self.page(2, 2)
+        self.fake(h)
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(rows), 2)
+
+    # ---- the caller that names a term --------------------------------
+
+    def test_an_explicit_term_is_honoured_as_one_query(self):
+        """board_health probes with a single query and must not trigger a
+        13-term fallback - it samples 579 boards and would multiply its own
+        footprint by 13 on every challenged one."""
+        self.fake(lambda u, d: self.page(1, 1))
+        rows = self.W.fetch_workday({**self.TOK, "_query": "devops"})
+        self.assertEqual([c["searchText"] for c in self.calls], ["devops"])
+        self.assertEqual(len(rows), 1)
+
+    def test_board_healths_empty_probe_still_reads_the_full_board(self):
+        """board_health passes _query='' deliberately. Empty is not a term,
+        so it gets the full read - which is what it was already doing, and
+        why its counts are the evidence this change rests on."""
+        self.fake(lambda u, d: self.page(2, 2))
+        rows = self.W.fetch_workday({**self.TOK, "_query": ""})
+        self.assertEqual([c["searchText"] for c in self.calls], [""])
+        self.assertEqual(len(rows), 2)
+
+    # ---- the page budget ---------------------------------------------
+
+    def test_the_full_read_gets_the_deeper_page_budget(self):
+        """Paging is the ONLY bound on an empty query, so the keyword budget
+        of 15 pages would truncate the big banks - board_health read exactly
+        300 for RBC, BMO, TD, CIBC, uOttawa and Ledcor, which is 15 x 20."""
+        self.assertGreater(self.W.WD_FULL_MAX_PAGES, self.W.WD_MAX_PAGES)
+        # `total` sits exactly at the cap, so the row guard allows it and the
+        # PAGE budget is what stops the read.
+        self.fake(lambda u, d: self.page(20, self.W.WD_FULL_MAX_ROWS, d["offset"]))
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(self.calls), self.W.WD_FULL_MAX_PAGES)
+        self.assertEqual(len(rows), self.W.WD_FULL_MAX_PAGES * self.W.WD_PAGE)
+
+    def test_the_full_read_can_never_truncate_silently(self):
+        """An invariant worth stating: the row cap IS the page budget
+        (WD_FULL_MAX_ROWS == WD_FULL_MAX_PAGES x WD_PAGE), so a full read
+        either reads the whole board or declines it and uses keywords. There
+        is no third outcome where it quietly returns a prefix - which is the
+        failure the old blind `while offset < 40` ceiling used to produce,
+        and the reason WD_TRUNCATED exists at all."""
+        self.assertEqual(self.W.WD_FULL_MAX_ROWS,
+                         self.W.WD_FULL_MAX_PAGES * self.W.WD_PAGE)
+        self.fake(lambda u, d: self.page(20, self.W.WD_FULL_MAX_ROWS, d["offset"]))
+        rows = self.W.fetch_workday(dict(self.TOK))
+        self.assertEqual(len(rows), self.W.WD_FULL_MAX_ROWS)
+        self.assertEqual(self.W.WD_TRUNCATED, [],
+                         "a complete read must not report truncation")
+
+    def test_the_keyword_path_still_reports_truncation(self):
+        """WD_TRUNCATED is the register that caught CIBC, whose 'linux' query
+        matches 489 of 490 reqs. The keyword path has no row cap, so it is
+        still where silent truncation could happen and still has to say so."""
+        self.fake(lambda u, d: self.page(20, 99999, d["offset"]))
+        tok = {k: v for k, v in self.TOK.items() if k != "country_facet"}
+        self.W.fetch_workday(tok)          # too big -> keyword fallback
+        self.assertTrue(self.W.WD_TRUNCATED)
+        self.assertIn("workday/T", self.W.WD_TRUNCATED[0])
+
+    def test_a_pinned_budget_never_reports_truncation(self):
+        """A deliberate shallow read is not accidental truncation -
+        WD_TRUNCATED is the register that caught CIBC, and warning about PwC
+        every half hour would train the reader to ignore it. Checked on the
+        keyword path, which is where a pinned target actually ends up."""
+        self.fake(lambda u, d: self.page(20, 99999, d["offset"]))
+        self.W.fetch_workday({**self.TOK, "max_pages": 2})
+        self.assertEqual(self.W.WD_TRUNCATED, [])
+
+    # ---- the cost argument -------------------------------------------
+
+    def test_one_tenant_is_one_task_so_the_burst_falls(self):
+        """The fan-out was the trigger: 50 tenants x 13 terms is 650 requests
+        a run before paging. One task a tenant is 50, and the per-tenant
+        semaphore sees 1 concurrent request instead of 13."""
+        self.assertEqual(len(adapters.expand("workday", dict(self.TOK))), 1)
+
+
+class TestDigestFooterSeparatesChallengeFromDeath(unittest.TestCase):
+    """A bot challenge and a dead token look identical and need opposite
+    remedies.
+
+    board_health split them on 2026-11-21; the sweep footer did not, so on
+    2026-11-24 a Workday-only sweep filed 19 challenged tenants under
+    "Dead boards - run discover.py --verify --add". Following that advice
+    would have re-pointed or pruned forty working boards whose tokens were
+    never the problem. These tests read the source because the footer is
+    assembled inside main(); the string is the contract.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            cls.src = fh.read()
+
+    def test_the_footer_splits_on_the_cloudflare_marker(self):
+        self.assertIn("challenged = [e for e in errors if CF_MITIGATED in e]",
+                      self.src)
+        self.assertIn("dead = [e for e in errors if CF_MITIGATED not in e]",
+                      self.src)
+
+    def test_only_genuinely_dead_boards_get_the_prune_instruction(self):
+        """The prune advice must be attached to `dead`, never to the whole
+        error list."""
+        i = self.src.index("Dead boards — run `discover.py --verify --add`")
+        window = self.src[i - 200:i + 200]
+        self.assertIn("if dead:", window)
+        self.assertIn("for e in dead", window)
+
+    def test_the_challenge_block_says_not_to_prune(self):
+        i = self.src.index("BOT CHALLENGE")
+        window = self.src[i:i + 400]
+        self.assertIn("Do NOT prune", window)
+        self.assertIn("pacing", window.lower())
+        self.assertIn("for e in challenged", window)
+
+    def test_the_marker_comes_from_fetchcore_not_a_literal(self):
+        """fetchcore owns the header name and req() is what stamps it onto the
+        error. A second copy of the string here would drift."""
+        self.assertIn("from fetchcore import CF_MITIGATED", self.src)
+        self.assertEqual(fc.CF_MITIGATED, "cf-mitigated")
+
+    def test_board_health_and_the_digest_agree_on_the_marker(self):
+        """Two readers, one truth. If these drift, one of them silently stops
+        recognising a challenge."""
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            bh_src = fh.read()
+        self.assertIn('CHALLENGE_MARK = "cf-mitigated"', bh_src)
+        self.assertEqual(fc.CF_MITIGATED, "cf-mitigated")
+
+
+class _Err(Exception):
+    """An HTTPError-shaped stand-in: the adapter triages on .code, exactly as
+    board_health does, so a bare code is all a test needs to carry."""
+
+    def __init__(self, code):
+        super().__init__(f"HTTP Error {code}")
+        self.code = code
 
 
 if __name__ == "__main__":

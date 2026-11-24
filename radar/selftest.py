@@ -620,14 +620,17 @@ def _accepted():
     # _cadence of N hours is polled 2N times a day, not N. Getting this wrong
     # is half of how the first ceilings came out too low.
     RUNS_PER_HOUR = 2
-    # Requests per board per run. One, except where an adapter fans a board out
-    # across search terms - Workday queries each tenant once per WD_QUERIES
-    # entry, so its worst case is boards x terms. Imported rather than
-    # hardcoded so adding a 14th search term moves the ceiling check with it.
+    # Requests per board per run, WORST CASE. One for most platforms. Workday
+    # reads each tenant's whole Canadian list in a single empty query and
+    # falls back to all 13 WD_QUERIES terms when that read is refused, so its
+    # worst case is 1 + 13 - and it is the adapter that owns that number, not
+    # this file. Taken from the adapter so that adding a search term, or
+    # changing how a tenant is read, moves the ceiling check with it rather
+    # than leaving it quietly behind.
     fanout = {}
     try:
-        from adapters.workday import WD_QUERIES
-        fanout["workday"] = len(WD_QUERIES)
+        from adapters.workday import WD_WORST_REQUESTS_PER_BOARD
+        fanout["workday"] = WD_WORST_REQUESTS_PER_BOARD
     except Exception:
         pass
     import datetime as _dt

@@ -56,11 +56,12 @@ def expand(src, tok):
 # The package's own surface. Anything platform-specific is reached through its
 # module - `from adapters import successfactors` then `successfactors.
 # looks_like(html)` - so that a caller's import says which platform it depends
-# on. WD_TRUNCATED is here because the sweep report is written by job_radar and
-# the truncation it reports is detected by the adapter.
-__all__ = ["ADAPTERS", "HYDRATORS", "WD_TRUNCATED", "expand", "platform"]
+# on. WD_TRUNCATED and WD_READS are here because the sweep report is written
+# by job_radar and what they describe is decided inside the adapter.
+__all__ = ["ADAPTERS", "HYDRATORS", "WD_READS", "WD_TRUNCATED", "expand",
+           "platform"]
 
-from .workday import WD_TRUNCATED                                  # noqa: E402,F401
+from .workday import WD_READS, WD_TRUNCATED                        # noqa: E402,F401
 
 
 def platform(name):
