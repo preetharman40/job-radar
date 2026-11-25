@@ -99,6 +99,7 @@
     "clutch",
     "coconutsoftware",
     "contactmonkey",
+    "databricks",
     "dropbox",
     "elastic",
     "fivetran",
@@ -106,6 +107,7 @@
     "gitlab",
     "globalrelay",
     "greenhouse",
+    "hootsuite",
     "instacart",
     "jfrog",
     "kaseya",
@@ -114,7 +116,6 @@
     "okta",
     "pagerduty",
     "stackadapt",
-    "stay22",
     "stripe",
     "tailscale",
     "tenstorrent",
@@ -145,9 +146,9 @@
     "facilityos",
     "homebase",
     "jobber",
-    "klue",
     "lightspeedhq",
     "maintainx",
+    "opslevel",
     "people-culture-talent",
     "reflow",
     "render",
@@ -171,6 +172,7 @@
     "swtch-energy"
   ],
   "smartrecruiters": [
+    "AECOM2",
     "AccorHotel",
     "AristaNetworks",
     "EgisGroup",
@@ -243,40 +245,15 @@
     }
   ],
   "jobvite": [],
-  "html": [],
-  "taleo": [
+  "html": [
     {
-      "name": "Alberta Health Services",
-      "base": "https://careers.albertahealthservices.ca",
-      "search_id": "146469417",
-      "queries": [
-        [
-          "category",
-          "177"
-        ],
-        [
-          "keywords",
-          "analyst"
-        ],
-        [
-          "keywords",
-          "cloud"
-        ],
-        [
-          "keywords",
-          "infrastructure"
-        ],
-        [
-          "keywords",
-          "network"
-        ],
-        [
-          "keywords",
-          "security"
-        ]
-      ]
+      "name": "City of Calgary",
+      "url": "https://www.calgary.ca/careers.html",
+      "link_re": "recruiting\\.calgary\\.ca",
+      "default_location": "Calgary, AB"
     }
   ],
+  "taleo": [],
   "wpjobs": [
     {
       "name": "David Aplin Group",
@@ -301,18 +278,8 @@
       "base": "https://jobs.ea.com/en_US/careers"
     }
   ],
-  "teamtailor": [
-    {
-      "name": "commonsku",
-      "base": "https://commonsku.na.teamtailor.com"
-    }
-  ],
-  "ultipro": [
-    {
-      "name": "Haventree Bank",
-      "board": "https://recruiting.ultipro.ca/HAV5100HBANK/JobBoard/cac8df59-088b-4449-aa9d-7a419f8521f1"
-    }
-  ],
+  "teamtailor": [],
+  "ultipro": [],
   "jobbank": [],
   "insightglobal": []
 }
