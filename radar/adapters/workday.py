@@ -256,10 +256,14 @@ WD_MAX_PAGES = 15
 WD_FULL_MAX_PAGES = 60
 
 # Requests against ONE board in the worst case: the full-list read, plus the
-# keyword fallback when that read is refused. selftest sizes the accepted-
-# refusal ceilings from this, so it has to describe the worst case and not the
-# happy path - if it described the happy path the ceilings would be set at 50
-# and a challenged day would breach them.
+# keyword fallback when that read is refused.
+#
+# This is the WIRE cost, and it is NOT the unit the accepted-refusal ceilings
+# are in. Those count error LINES in the digest, one per task, so 50 dark
+# tenants are 50 lines standing in front of 50 x 14 real refusals. Sizing a
+# ceiling from this number was the bug of 2026-11-25 - see _accepted in
+# targets.json. Kept because the distance between 50 and 700 is the only
+# record of what a dark run actually costs, and nothing else measures it.
 WD_WORST_REQUESTS_PER_BOARD = 1 + len(WD_QUERIES)
 
 # Most rows a DEFAULT full read will page through before giving up and using

@@ -611,8 +611,13 @@ def _accepted():
         still "expected".
       * a `why` too short to be a reason. The next reader is the person
         deciding whether this is still true.
-      * a ceiling BELOW the worst case of the condition being accepted, which
-        is the one that actually bit. See the arithmetic below.
+      * a ceiling outside the arithmetic of the condition being accepted, in
+        EITHER direction. Below the worst case, the known condition breaches
+        the envelope and fires exactly the alert this entry exists to
+        suppress. Above twice it, nothing can ever breach, which is the same
+        silence the entry is most constrained against - and is worse, because
+        the config still reads as bounded. Both have shipped here. See the
+        arithmetic below.
     """
     MAX_ACCEPT_DAYS = 30
     MIN_WHY = 60
@@ -620,23 +625,27 @@ def _accepted():
     # _cadence of N hours is polled 2N times a day, not N. Getting this wrong
     # is half of how the first ceilings came out too low.
     RUNS_PER_HOUR = 2
-    # Requests per board per run, WORST CASE. One for most platforms. Workday
-    # reads each tenant's whole Canadian list in a single empty query and
-    # falls back to all 13 WD_QUERIES terms when that read is refused, so its
-    # worst case is 1 + 13 - and it is the adapter that owns that number, not
-    # this file. Taken from the adapter so that adding a search term, or
-    # changing how a tenant is read, moves the ceiling check with it rather
-    # than leaving it quietly behind.
-    fanout = {}
-    try:
-        from adapters.workday import WD_WORST_REQUESTS_PER_BOARD
-        fanout["workday"] = WD_WORST_REQUESTS_PER_BOARD
-    except Exception:
-        pass
     import datetime as _dt
     sys.path.insert(0, HERE)
+    import adapters
     import job_radar as jr
     t = json.load(open(os.path.join(HERE, "targets.json")))
+
+    def worst_lines(src):
+        """Refusal LINES in one fully refused run - the unit the ceilings are
+        compared against, which is NOT requests.
+
+        Both counters read the digest text rather than the wire: cronwrap.sh
+        and ratecheck.py regex `HTTP Error 429` out of a lane log, and the
+        sweep appends exactly one error line per task (job_radar.py:1716)
+        however many requests that task made behind it. So a fully dark run
+        is one line per task, and `expand` decides how many tasks a board
+        entry becomes: 50 Workday tenants were 650 tasks until 2026-11-24 and
+        are 50 since. Derived from the live board list and the live expand,
+        because both have moved under these ceilings already - the board list
+        once, the fan-out once, in opposite directions.
+        """
+        return sum(len(adapters.expand(src, tok)) for tok in (t.get(src) or []))
     live, problems = jr.accepted_refusals(t)
     raw = {k: v for k, v in (t.get(jr.ACCEPT_KEY) or {}).items()
            if not k.startswith("_")}
@@ -650,20 +659,35 @@ def _accepted():
         if len(str(spec.get("why", ""))) < MIN_WHY:
             problems.append(f"{src}: why is {len(str(spec.get('why','')))} "
                             f"chars, needs {MIN_WHY}")
-        # The fifth failure mode, and the one that was live on 2026-11-22: a
-        # ceiling sized from an OBSERVED day rather than from the arithmetic.
-        # An observed day is the lucky case - some queries get through - so
-        # Workday's measured worst run of 467 looked comfortable under a 500
-        # ceiling while the real worst case, every tenant challenged on every
-        # query, is 50 x 13 = 650. A day like that would breach the envelope
-        # and fire exactly the alert this entry exists to suppress, which is
-        # worse than having no envelope: it would read as an escalation.
-        # Sized from config, so the ceiling cannot silently fall behind the
-        # board list it is meant to cover.
-        worst_run = len(t.get(src) or []) * fanout.get(src, 1)
+        # The fifth failure mode, and the only one that has shipped here
+        # twice - in both directions.
+        #
+        # TOO LOW (live 2026-11-22): 500 per run, sized from the worst day on
+        # record, 467. An observed day is the LUCKY case, because the
+        # challenge is per request and some queries get through, so the
+        # arithmetic worst case - every tenant challenged on every one of 13
+        # terms, 650 - sat above the ceiling and a fully dark day would have
+        # read as an escalation.
+        #
+        # TOO HIGH (live 2026-11-24, found 2026-11-25): 700 per run, sized as
+        # 50 tenants x 14 REQUESTS. The counters have never counted requests
+        # (see worst_lines), and the same day's read change collapsed 13
+        # tasks per tenant to one, so the counter's own maximum fell to 50
+        # while the ceiling stood at 700. An unreachable ceiling is the
+        # failure mode this whole entry is constrained against: silence that
+        # looks like a bound.
+        #
+        # Hence a window, not a floor: at least the worst case, under twice
+        # it. Both ends derived from config, so neither can fall behind the
+        # board list or the task fan-out.
+        worst_run = worst_lines(src)
         if worst_run and spec["ceiling_per_run"] < worst_run:
             problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
                             f"is under the {worst_run} of a fully refused run")
+        elif worst_run and spec["ceiling_per_run"] >= worst_run * 2:
+            problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
+                            f"is over twice the {worst_run} of a fully refused "
+                            f"run, so no run can ever breach it")
         hours = ((t.get(jr.PACE_KEY) or {}).get(src) or {}).get("hours")
         polls = (len(hours) * RUNS_PER_HOUR
                  if isinstance(hours, list) and hours else None)
@@ -672,13 +696,17 @@ def _accepted():
             problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
                             f"is under the {worst_day} of a fully refused day "
                             f"({polls} polls)")
+        elif worst_day and spec["ceiling_per_day"] >= worst_day * 2:
+            problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
+                            f"is over twice the {worst_day} of a fully refused "
+                            f"day ({polls} polls), so no day can ever breach it")
     if problems:
         return False, "; ".join(problems)[:140]
     if not raw:
         return True, "nothing accepted"
     return True, "; ".join(
         f"{src} until {spec['until'][:10]} (run "
-        f"{spec['ceiling_per_run']}>={len(t.get(src) or []) * fanout.get(src, 1)}"
+        f"{spec['ceiling_per_run']}>={worst_lines(src)} lines"
         f", day {spec['ceiling_per_day']})"
         for src, spec in sorted(live.items()))[:140] or \
         "entries present but none in force"

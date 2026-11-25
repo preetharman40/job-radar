@@ -4861,17 +4861,21 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
     per request, so some queries get through and the refusal count lands
     below the fan-out rather than at it.
 
-    The fan-out is knowable exactly: Workday queries each tenant once per
-    WD_QUERIES term, so a run in which every tenant is challenged on every
-    term is 50 x 13 = 650, and the daily lane fires at :07 AND :37, so four
-    cadence hours are eight polls - 5,200 in a day. A day like that was
-    always possible and would have breached both ceilings, firing exactly the
-    alert the entry exists to suppress. That is worse than having no
-    envelope: a breach is supposed to mean the condition ESCALATED, and this
-    one would have meant only that today was unlucky.
+    The replacement was then wrong in the other direction. On 2026-11-24 the
+    ceilings were raised to 700 and 5,600, sized as 50 tenants x 14 REQUESTS
+    - but no counter here has ever counted requests. cronwrap.sh and
+    ratecheck.py both regex `HTTP Error 429` out of a lane log, and the sweep
+    appends exactly one error line per task, so the unit is LINES. The same
+    day's read change collapsed 13 tasks per tenant to one, which took the
+    counter's own maximum down to 50 per run while the ceiling stood at 700.
+    An unreachable ceiling is the worse bug of the two: a low one fires when
+    it should not, a high one can never fire at all, so the config reads as
+    bounded while the alert is dead - the silence the entry exists to prevent.
 
-    These tests assert the property on the live config rather than the
-    wording in selftest.py, so they fail on the numbers that shipped.
+    So the property is a WINDOW, not a floor: at least the worst case, under
+    twice it. Both ends come from the live board list and the live `expand`,
+    and these tests assert it on the live config rather than on the wording
+    in selftest.py, so they fail on numbers that have actually shipped.
     """
 
     RUNS_PER_HOUR = 2       # the daily lane fires at :07 and :37
@@ -4880,12 +4884,14 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
     def setUpClass(cls):
         with open(os.path.join(HERE, "targets.json")) as fh:
             cls.tg = json.load(fh)
-        from adapters.workday import WD_WORST_REQUESTS_PER_BOARD
-        cls.terms = WD_WORST_REQUESTS_PER_BOARD
 
     def worst_run(self, src):
-        fan = self.terms if src == "workday" else 1
-        return len(self.tg.get(src) or []) * fan
+        """Refusal lines in one fully dark run: one per task, and `expand` is
+        what turns a board entry into tasks. Asking the real expand means a
+        change to the fan-out moves this with it - the 2026-11-24 collapse
+        from 650 tasks to 50 would otherwise have gone unnoticed here too."""
+        return sum(len(adapters.expand(src, tok))
+                   for tok in (self.tg.get(src) or []))
 
     def test_a_fully_refused_run_is_inside_the_per_run_ceiling(self):
         live, _ = jr.accepted_refusals(self.tg)
@@ -4894,9 +4900,9 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
             worst = self.worst_run(src)
             self.assertGreaterEqual(
                 spec["ceiling_per_run"], worst,
-                f"{src}: every board refused on every query is {worst} in one "
-                f"run, over the {spec['ceiling_per_run']} ceiling - the known "
-                f"condition would fire the alert it is meant to suppress")
+                f"{src}: every task refused is {worst} lines in one run, over "
+                f"the {spec['ceiling_per_run']} ceiling - the known condition "
+                f"would fire the alert it is meant to suppress")
 
     def test_a_fully_refused_day_is_inside_the_per_day_ceiling(self):
         live, _ = jr.accepted_refusals(self.tg)
@@ -4935,8 +4941,45 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
             st = fh.read()
         self.assertIn("ceiling_per_run", st)
         self.assertIn("RUNS_PER_HOUR", st)
-        self.assertIn("WD_WORST_REQUESTS_PER_BOARD", st)
+        self.assertIn("adapters.expand", st)
         self.assertIn("is under the", st)
+
+    def test_selftest_rejects_a_ceiling_nothing_can_ever_breach(self):
+        """The upper end of the window has to be checked where it runs every
+        morning, not only here. 700 against a reachable maximum of 50 passed
+        every test in this file for a day because the only assertion on the
+        upper bound lived in test_pure, which the cron lanes never run."""
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn("over twice the", st)
+        self.assertIn("can ever breach", st)
+
+    def test_one_error_line_per_task_is_what_makes_the_unit_lines(self):
+        """Everything above rests on this: the sweep records exactly ONE
+        error per task, so a dark run cannot produce more lines than it has
+        tasks however many requests each task made behind it. A second
+        append, or one moved inside a retry or page loop, would put the
+        ceilings back in request units without changing a single number."""
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            body = fh.read()
+        self.assertEqual(
+            body.count("errors.append("), 1,
+            "more than one place appends a board error: the ceilings are in "
+            "lines per task and that is no longer one line per task")
+
+    def test_the_counters_count_lines_not_requests(self):
+        """Named so the next reader cannot repeat 2026-11-24: both counters
+        read the digest TEXT. Nothing anywhere counts actual requests, so a
+        ceiling in request units is comparing against a number that is never
+        produced."""
+        with open(os.path.join(HERE, "cronwrap.sh")) as fh:
+            wrap = fh.read()
+        self.assertIn("re.findall", wrap)
+        self.assertIn("429", wrap)
+        with open(os.path.join(HERE, "ratecheck.py")) as fh:
+            rc = fh.read()
+        self.assertIn("HTTP_429", rc)
+        self.assertIn("re.compile", rc)
 
     def test_the_two_runs_an_hour_fact_is_written_down(self):
         """Reading four cadence hours as four polls is half of how the first
