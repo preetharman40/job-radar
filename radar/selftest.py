@@ -650,7 +650,22 @@ def _accepted():
     raw = {k: v for k, v in (t.get(jr.ACCEPT_KEY) or {}).items()
            if not k.startswith("_")}
     now = _dt.datetime.now(_dt.timezone.utc)
-    for src, spec in sorted(live.items()):
+
+    # Every entry PRESENT, not only the ones in force. An expiry lapsing is
+    # the design working (see accepted_refusals), but the ceilings on a
+    # lapsed entry still have to be right, because renewing one is a one-word
+    # edit to `until` and nothing would re-check the numbers it carries.
+    # Malformed entries are already complaints from accepted_refusals; they
+    # are skipped here rather than crashing the check that reports them.
+    KEYS = ("until", "why", "ceiling_per_run", "ceiling_per_day")
+    checkable = {
+        src: spec for src, spec in raw.items()
+        if isinstance(spec, dict) and not (set(KEYS) - set(spec))
+        and all(isinstance(spec[k], int) and not isinstance(spec[k], bool)
+                for k in ("ceiling_per_run", "ceiling_per_day"))
+        and isinstance(spec["until"], str)}
+
+    for src, spec in sorted(checkable.items()):
         when = _dt.datetime.fromisoformat(spec["until"].replace("Z", "+00:00"))
         days = (when - now).total_seconds() / 86400.0
         if days > MAX_ACCEPT_DAYS:
@@ -704,12 +719,15 @@ def _accepted():
         return False, "; ".join(problems)[:140]
     if not raw:
         return True, "nothing accepted"
+    # LAPSED is said out loud rather than reported as "none in force": the
+    # entry is still the record of the decision, the alert is back on, and
+    # the reader needs to know which of the two it is looking at.
     return True, "; ".join(
-        f"{src} until {spec['until'][:10]} (run "
-        f"{spec['ceiling_per_run']}>={worst_lines(src)} lines"
+        f"{src} {'until' if src in live else 'LAPSED'} {spec['until'][:10]} "
+        f"(run {spec['ceiling_per_run']}>={worst_lines(src)} lines"
         f", day {spec['ceiling_per_day']})"
-        for src, spec in sorted(live.items()))[:140] or \
-        "entries present but none in force"
+        for src, spec in sorted(checkable.items()))[:140] or \
+        "entries present but none readable"
 
 
 @check(3, "any platform cadence is well-formed and leaves coverage")

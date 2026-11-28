@@ -4838,17 +4838,32 @@ class TestAcceptanceCannotGoDeaf(unittest.TestCase):
     def test_the_live_config_accepts_workday_and_is_bounded(self):
         """The decision taken on 2026-11-21: live with the reduced coverage.
         Pinned so that lifting it is a deliberate edit, and bounded so it
-        lifts itself if nobody edits anything."""
+        lifts itself if nobody edits anything.
+
+        It asserts the ENTRY, not that the entry is in force today. An expiry
+        that has lapsed is the design working - accepted_refusals says so in
+        as many words - and a test that reds out on the calendar advancing is
+        a trap: the pre-commit hook runs this file, so from the moment the
+        envelope lifted on 2026-11-28 at 07:00 every commit was blocked and
+        every morning check read FAILED while nothing at all was wrong. A
+        suite that goes red on schedule teaches the reader to ignore red,
+        which is the same disease as a monitor going deaf.
+        """
         with open(os.path.join(HERE, "targets.json")) as fh:
             tg = json.load(fh)
-        live, probs = jr.accepted_refusals(tg)
+        _, probs = jr.accepted_refusals(tg)
         self.assertEqual(probs, [])
-        self.assertIn("workday", live)
-        when = datetime.fromisoformat(
-            live["workday"]["until"].replace("Z", "+00:00"))
+        raw = {k: v for k, v in (tg.get(jr.ACCEPT_KEY) or {}).items()
+               if not k.startswith("_")}
+        self.assertIn("workday", raw,
+                      "the entry is the record of the 2026-11-21 decision and "
+                      "of its ceilings; removing it should be deliberate, and "
+                      "letting it expire does not remove it")
+        entry = raw["workday"]
+        when = datetime.fromisoformat(entry["until"].replace("Z", "+00:00"))
         days = (when - datetime.now(timezone.utc)).total_seconds() / 86400.0
         self.assertLess(days, 30, "an acceptance this long is not a review")
-        self.assertIn("cf-mitigated", live["workday"]["why"])
+        self.assertIn("cf-mitigated", entry["why"])
 
 
 class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
@@ -4885,6 +4900,20 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
         with open(os.path.join(HERE, "targets.json")) as fh:
             cls.tg = json.load(fh)
 
+    def entries(self):
+        """Every acceptance PRESENT, in force or lapsed.
+
+        Checking only the in-force ones meant that the moment the envelope
+        expired (2026-11-28 07:00) the suite went red AND stopped checking
+        the numbers - the two worst possible reactions to a planned event,
+        arriving together. A lapsed entry still has to carry right ceilings:
+        renewing one is a one-word edit to `until`, and nothing else would
+        re-read what it carries.
+        """
+        return {k: v for k, v in (self.tg.get(jr.ACCEPT_KEY) or {}).items()
+                if not k.startswith("_") and isinstance(v, dict)
+                and "ceiling_per_run" in v and "ceiling_per_day" in v}
+
     def worst_run(self, src):
         """Refusal lines in one fully dark run: one per task, and `expand` is
         what turns a board entry into tasks. Asking the real expand means a
@@ -4894,9 +4923,10 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
                    for tok in (self.tg.get(src) or []))
 
     def test_a_fully_refused_run_is_inside_the_per_run_ceiling(self):
-        live, _ = jr.accepted_refusals(self.tg)
-        self.assertTrue(live, "nothing accepted, so nothing to bound")
-        for src, spec in live.items():
+        entries = self.entries()
+        self.assertTrue(entries, "no acceptance entry at all, so there is "
+                                 "nothing here to bound")
+        for src, spec in entries.items():
             worst = self.worst_run(src)
             self.assertGreaterEqual(
                 spec["ceiling_per_run"], worst,
@@ -4905,9 +4935,8 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
                 f"would fire the alert it is meant to suppress")
 
     def test_a_fully_refused_day_is_inside_the_per_day_ceiling(self):
-        live, _ = jr.accepted_refusals(self.tg)
         paced = self.tg.get(jr.PACE_KEY) or {}
-        for src, spec in live.items():
+        for src, spec in self.entries().items():
             hours = (paced.get(src) or {}).get("hours")
             if not isinstance(hours, list) or not hours:
                 continue
@@ -4923,8 +4952,7 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
         """A ceiling has to be a tripwire, not a formality. Above the worst
         case it must still be close enough to it that one more tenant, or one
         more search term, is what trips it - not a tenfold change."""
-        live, _ = jr.accepted_refusals(self.tg)
-        for src, spec in live.items():
+        for src, spec in self.entries().items():
             worst = self.worst_run(src)
             if not worst:
                 continue
