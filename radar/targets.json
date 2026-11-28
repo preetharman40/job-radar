@@ -25,7 +25,12 @@
   "_cadence": {
     "_note": "platform -> {\"hours\": [local hours]}. The platform is polled only on runs that fall in those hours and skipped on every other run, which the sweep footer says out loud. A malformed entry polls every run and complains. Hour granularity: a lane that runs twice in an hour polls twice. See paced_sources in job_radar.py.",
     "workday": {
-      "hours": [7, 11, 15, 19],
+      "hours": [
+        7,
+        11,
+        15,
+        19
+      ],
       "_why": "50 enterprise tenants x 13 search terms = 650 queries per run (the read as it was until 2026-11-24; it is now ONE full-board read per tenant, falling back to the 13 terms only when that read is refused or the board does not fit the page budget), and the daily lane runs 26 times a day: 16,900 queries a day at RBC, TD, BMO, CIBC, Manulife and 45 others for one person's job search. Disproportionate however they answer it, and most of it buys nothing - an enterprise req lives for weeks, so asking every 30 minutes finds the same posting 26 times. At :07 and :37 these four hours are 8 polls a day, 5,200 queries, a 69% cut. Separately, Cloudflare serves a bot challenge (cf-mitigated: challenge, delivered as HTTP 429) on most of these tenants and no cadence fixes that - this is about our footprint, not about getting through."
     }
   },
@@ -241,6 +246,7 @@
     "actian",
     "agiloft",
     "anchorage",
+    "baselane",
     "bazaarvoice",
     "blackbirdinteractive",
     "bluecatnetworks",
