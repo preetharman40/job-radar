@@ -97,7 +97,6 @@
     "censys",
     "chainguard",
     "clutch",
-    "coconutsoftware",
     "contactmonkey",
     "databricks",
     "dropbox",
@@ -111,26 +110,29 @@
     "instacart",
     "jfrog",
     "kaseya",
+    "kevgroup",
     "later",
     "mercury",
     "okta",
     "pagerduty",
     "stackadapt",
+    "stay22",
     "stripe",
     "tailscale",
+    "tanium",
     "tenstorrent",
-    "trolley",
-    "workleap"
+    "trolley"
   ],
   "lever": [
+    "baselane",
     "crypto",
     "eqbank",
     "magnetforensics",
     "matchgroup",
     "pointclickcare",
-    "smiledigitalhealth",
     "telesat",
-    "waabi"
+    "waabi",
+    "waveapps"
   ],
   "ashby": [
     "1password",
@@ -149,10 +151,7 @@
     "lightspeedhq",
     "maintainx",
     "opslevel",
-    "people-culture-talent",
-    "reflow",
     "render",
-    "resend",
     "sentry",
     "sophos",
     "sovra",
@@ -168,8 +167,7 @@
   ],
   "workable": [
     "irth-solutions",
-    "mlabs",
-    "swtch-energy"
+    "mlabs"
   ],
   "smartrecruiters": [
     "AECOM2",
@@ -178,6 +176,7 @@
     "EgisGroup",
     "GDMSI",
     "Medfar",
+    "Miratech1",
     "Scalian",
     "ServiceNow",
     "Ubisoft2"
@@ -279,7 +278,12 @@
     }
   ],
   "teamtailor": [],
-  "ultipro": [],
+  "ultipro": [
+    {
+      "name": "Haventree Bank",
+      "board": "https://recruiting.ultipro.ca/HAV5100HBANK/JobBoard/cac8df59-088b-4449-aa9d-7a419f8521f1"
+    }
+  ],
   "jobbank": [],
   "insightglobal": []
 }
