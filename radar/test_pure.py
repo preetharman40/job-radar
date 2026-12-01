@@ -2599,6 +2599,96 @@ class TestFloorCheckExitCodes(unittest.TestCase):
 
 
 
+class TestTheAlertSaysSomethingStillTrue(unittest.TestCase):
+    """What the alert tells you to do has to still be worth doing.
+
+    The 2026-11-28 07:17 push - the one that reached the phone when the
+    acceptance envelope lapsed - ended with "Cut the footprint with _cadence
+    in targets.json". The cadence had gone in on 11-21. For nine days the
+    alert handed out advice from before the fix it was reporting on, which is
+    how a remedy line stops being read: the reader checks, finds it already
+    done, and skips the sentence next time.
+
+    The same push opened with "25 429s in one daily run". It was 25 refused
+    board READS - one log line each - and behind a Workday line sit up to 14
+    real requests. Both counters have always counted lines (see
+    TestCeilingsClearTheirOwnWorstCase); the alert was the last place still
+    calling them requests.
+    """
+
+    rc_mod = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.rc_mod = _mod("rc_msg", "ratecheck.py")
+
+    def _alert(self, tg, challenged=True, n=25):
+        """-> the printed alert for one dark run, against `tg` as config."""
+        rc_mod = self.rc_mod
+        d = tempfile.mkdtemp()
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        tail = (": Too Many Requests (cf-mitigated: challenge)" if challenged
+                else ": Too Many Requests")
+        lines = ["# Job Radar - NEW SINCE LAST RUN - " + ts]
+        lines += [f"- workday/Waterloo: HTTPError HTTP Error 429{tail}"] * n
+        with open(os.path.join(d, "radar.log"), "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        tgf = os.path.join(d, "targets.json")
+        with open(tgf, "w") as fh:
+            json.dump(tg, fh)
+        keep = (rc_mod.HERE, rc_mod.LANES, jr.TARGETS, sys.argv)
+        buf = io.StringIO()
+        try:
+            rc_mod.HERE = d
+            rc_mod.LANES = (("daily", "radar.log"),)
+            jr.TARGETS = tgf
+            sys.argv = ["ratecheck.py", "--days", "2"]
+            with contextlib.redirect_stdout(buf):
+                rc_mod.main()
+        finally:
+            rc_mod.HERE, rc_mod.LANES, jr.TARGETS, sys.argv = keep
+        out = buf.getvalue()
+        hit = [l for l in out.splitlines() if "!!" in l]
+        self.assertTrue(hit, f"no alert in:\n{out}")
+        return hit[0]
+
+    def test_the_alert_does_not_call_refused_reads_requests(self):
+        msg = self._alert({})
+        self.assertIn("25 board reads refused in one daily run", msg)
+        self.assertNotIn("25 429s", msg)
+
+    def test_an_unpaced_platform_is_still_told_to_cut_its_footprint(self):
+        """The old advice was not wrong, it was DONE. On a platform polled
+        every run it is still the first move, so it has to survive."""
+        msg = self._alert({})
+        self.assertIn("Cut the footprint with _cadence", msg)
+
+    def test_a_paced_platform_is_not_told_to_do_what_it_already_did(self):
+        msg = self._alert({"_cadence": {"workday": {"hours": [7, 11, 15, 19]}}})
+        self.assertNotIn("Cut the footprint", msg)
+        self.assertIn("already paced to 4 hours a day", msg)
+        self.assertIn("CHANGE in size", msg)
+
+    def test_a_real_throttle_still_points_at_the_burst_cap(self):
+        """The challenge/throttle split is the whole reason this file reads
+        cf-mitigated. Fixing the challenge branch must not blunt the other."""
+        msg = self._alert({"_cadence": {"workday": {"hours": [7]}}},
+                          challenged=False)
+        self.assertIn("rate-limited", msg)
+        self.assertIn("WD_TENANT_BURST", msg)
+        self.assertNotIn("already paced", msg)
+
+    def test_the_remedy_stays_out_of_the_push_title(self):
+        """ntfy truncates a title at 80 characters and the remedy can run to
+        three lines. It belongs in the log line, where there is room, not in
+        the one string the phone actually shows."""
+        with open(os.path.join(HERE, "ratecheck.py")) as fh:
+            body = fh.read()
+        head = body.split('"title": (')[1].split("),")[0]
+        self.assertIn("what", head)
+        self.assertNotIn("remedy", head)
+
+
 class TestRatecheckExitCodes(unittest.TestCase):
     """The checker that watched 116,471 rate-limit errors go by.
 

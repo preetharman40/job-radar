@@ -146,6 +146,35 @@ HTTP_429 = re.compile(r"HTTP\s*Error\s*429\b"
 # advice had been pointing at the wrong lever the whole time.
 CF_CHALLENGE = re.compile(r"cf-mitigated", re.I)
 
+
+def remedy(plat, tg, challenge):
+    """The next thing to actually DO, decided from config rather than fixed.
+
+    A remedy line that is already done is worse than no remedy line: the
+    reader checks, finds it applied, and learns to skip the sentence. This
+    one said "Cut the footprint with _cadence in targets.json" for nine days
+    after the cadence went in on 2026-11-21, so by the time the envelope
+    lapsed on 11-28 the alert was handing out advice from before the fix it
+    was reporting on.
+
+    So it reads the config. If the platform is NOT paced, cutting the
+    footprint is still the first move. If it is, there is nothing left on
+    this side - a challenge does not answer to pacing - and the alert's job
+    changes from "do this" to "this is new, and here is where to look".
+    """
+    pace = ((tg.get(jr.PACE_KEY) or {}).get(plat) or {}).get("hours")
+    if not challenge:
+        return ("Lower WD_TENANT_BURST in adapters/workday.py."
+                if plat == "workday" else
+                f"This one IS a throttle: slow the {plat} adapter down.")
+    if not isinstance(pace, list) or not pace:
+        return (f"Cut the footprint with _cadence in targets.json - {plat} is "
+                f"polled on every run.")
+    return (f"{plat} is already paced to {len(pace)} hours a day and nothing "
+            f"on this side clears a challenge, so this is a CHANGE in size: "
+            f"look for added boards, a wider expand, or the challenge "
+            f"spreading to tenants that used to answer.")
+
 # The board label runs to the colon before the error. `- (\S+):` could not
 # match a name containing a space, so every Workday tenant - TC Energy, Sun
 # Life, Canadian Tire - was silently absent from the "boards affected" tally,
@@ -381,8 +410,8 @@ def main():
     accepted, acc_problems = {}, []
     if bad and not held:
         try:
-            accepted, acc_problems = jr.accepted_refusals(
-                json.load(open(jr.TARGETS)))
+            with open(jr.TARGETS) as fh:
+                accepted, acc_problems = jr.accepted_refusals(json.load(fh))
         except Exception as e:                       # unreadable config
             acc_problems = [f"cannot read {jr.TARGETS}: {type(e).__name__}"]
     over = []
@@ -429,10 +458,16 @@ def main():
               f"but {detail} - not alerting")
     elif bad:
         if by_run[0] >= PER_SWEEP_ALERT:
-            what = f"{by_run[0]} 429s in one {by_run[2]} run"
+            # "25 429s" read as 25 requests. It is 25 refused board READS,
+            # one log line each, and behind a Workday line sit up to 14 real
+            # requests - the full-board read plus the keyword fallback. The
+            # ceilings in targets.json count the same lines, so the alert and
+            # the envelope now say the same thing in the same unit.
+            what = f"{by_run[0]} board reads refused in one {by_run[2]} run"
             lane, total = by_run[2], by_run[1]
         else:
-            what = f"{by_day[0]} 429s across the {by_day[2]} lane"
+            what = (f"{by_day[0]} board reads refused across the "
+                    f"{by_day[2]} lane")
             lane, total = by_day[2], by_day[0]
         # Which fault is it? Counted from the day's own log lines rather than
         # assumed, because the remedy differs completely and the old fixed
@@ -442,24 +477,31 @@ def main():
         day_chal = sum(v for k, v in chals.items()
                        if day_of.get(k, "") == today)
         worst_board = boards.most_common(1)[0][0] if boards else "?"
-        if day_chal and day_chal * 2 >= day_429:
+        challenge = bool(day_chal) and day_chal * 2 >= day_429
+        # The platform comes out of the worst board's own label, so the
+        # remedy is about the thing that is actually refusing us.
+        plat = worst_board.split("/")[0] if "/" in worst_board else worst_board
+        try:
+            with open(jr.TARGETS) as fh:
+                tg = json.load(fh)
+        except Exception:                            # unreadable config
+            tg = {}                                  # falls back to "not paced"
+        if challenge:
             msg = (f"Radar BOT-CHALLENGED, not throttled: {what} on {today}, "
                    f"{day_chal} of {day_429} refusals carry "
                    f"cf-mitigated. Pacing cannot clear it - one isolated "
                    f"request gets the same answer. Worst board: "
-                   f"{worst_board}. Cut the footprint with _cadence in "
-                   f"targets.json.")
+                   f"{worst_board}. {remedy(plat, tg, True)}")
         else:
             msg = (f"Radar rate-limited: {what} on {today}, {total} in the "
                    f"{lane} lane today. Worst board: {worst_board}. "
-                   f"Lower WD_TENANT_BURST in adapters/workday.py.")
+                   f"{remedy(plat, tg, False)}")
         print(f"\n  !! {msg}")
         if a.notify:
             topic = jr.ntfy_topic()
             if topic:
                 jr.notify([{"score": 0,
-                            "title": (f"Bot-challenged: {what}"
-                                      if day_chal and day_chal * 2 >= day_429
+                            "title": (f"Bot-challenged: {what}" if challenge
                                       else f"Rate limited: {what}"),
                             "company": "job radar",
                             "location": (boards.most_common(1)[0][0]
