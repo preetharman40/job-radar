@@ -2599,6 +2599,150 @@ class TestFloorCheckExitCodes(unittest.TestCase):
 
 
 
+class TestAProvinceNamedToExcludeItIsNotALocation(unittest.TestCase):
+    """"Canada Wide - Excluding Quebec" is not a Quebec posting.
+
+    Safe Software files four Canada-wide DevOps reqs under that string.
+    provinces_of read it as {"QC"} - the single province they cannot be done
+    from - which cost in both directions and said nothing either way:
+    `--province ON` dropped all four, because a non-empty set that does not
+    intersect is a miss, while `--province QC` offered them up. The job the
+    radar was shown to have missed was on this board.
+    """
+
+    def test_a_country_wide_posting_that_rules_one_province_out_is_not_pinned(self):
+        self.assertEqual(jr.provinces_of("Canada Wide - Excluding Quebec"),
+                         set())
+
+    def test_a_province_named_positively_survives_an_exclusion_elsewhere(self):
+        """The slash is a location separator, so the clause ends at it. Safe
+        Software's own HR reqs read exactly like this."""
+        self.assertEqual(
+            jr.provinces_of("British Columbia / Canada Wide - Excluding Quebec"),
+            {"BC"})
+
+    def test_a_comma_continues_an_exclusion_list_rather_than_ending_it(self):
+        """"excluding Quebec, Alberta" excludes both. Ending the clause at
+        the comma would have collected Alberta as a location."""
+        self.assertEqual(jr.provinces_of("Canada excluding Quebec, Alberta"),
+                         set())
+
+    def test_the_other_ways_a_board_says_it(self):
+        for loc in ("Canada (except Quebec)",
+                    "Anywhere in Canada outside of Quebec",
+                    "Canada, excl. Quebec",
+                    "All provinces other than Quebec"):
+            self.assertEqual(jr.provinces_of(loc), set(), loc)
+
+    def test_the_fifty_three_alberta_postings_case_still_holds(self):
+        """The regression guard already in job_radar: folding US state codes
+        to lowercase made "or" match in "Remote (ON, AB, BC, or NS Only)" and
+        silently dropped 53 Canadian postings. The word "or" is not an
+        exclusion marker and must not become one.
+
+        NS is absent, and that is PRE-EXISTING, not the exclusion change:
+        PROV_CODE requires a comma, slash or bracket before a bare code, and
+        here NS is preceded by "or ". Verified against HEAD before writing
+        this - the original two lines return the same three. Recorded rather
+        than fixed: a job eligible in ON/AB/BC/NS still matches those three,
+        so only `--province NS` loses it. Widening PROV_CODE's prefix is a
+        separate change with its own regression surface - the prefix is what
+        stops "or" and other English words matching.
+        """
+        self.assertEqual(jr.provinces_of("Remote (ON, AB, BC, or NS Only)"),
+                         {"ON", "AB", "BC"})
+
+    def test_plain_locations_are_untouched(self):
+        self.assertEqual(jr.provinces_of("Toronto, Ontario"), {"ON"})
+        self.assertEqual(jr.provinces_of("Montreal, QC"), {"QC"})
+        self.assertEqual(jr.provinces_of("Canada Wide"), set())
+
+    def test_an_empty_province_set_is_kept_by_every_province_filter(self):
+        """Which is what makes the empty answer the RIGHT one rather than a
+        second way to lose the job. If this filter ever stops keeping the
+        empty set, the fix above becomes the bug it replaced."""
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            body = fh.read()
+        self.assertIn('if not j["provinces"] or (set(j["provinces"]) & provs)',
+                      body)
+
+
+class TestABoardSlugShorterThanItsCompanyName(unittest.TestCase):
+    """How ashby/safe stayed invisible for the radar's whole existence.
+
+    variants() strips legal suffixes (Inc, Ltd) and tier 2 APPENDS
+    descriptive ones - software, labs, technologies. It never removes them,
+    so "Safe Software" produced safesoftware and safe-software and never
+    `safe`, which is the real board and carries four Canada-wide DevOps reqs.
+
+    The file's own comment explains why nobody had done this: stripping
+    descriptors probes generic words, and generic words are how five
+    Recruitee DEMO accounts got into targets.json. So the tokens are kept
+    apart from variants(), probed last, and never added on the strength of a
+    200 - `lever/safe` answers with 25 postings and belongs to a DIFFERENT
+    company ("Security Researcher II (WAF)", "SDE III - Engineering
+    Productivity"), which is the whole reason for the identity test.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dc = _mod("dc_short", "discover.py")
+
+    def test_the_board_we_missed_is_now_a_candidate(self):
+        self.assertIn("safe", self.dc.shortened("Safe Software"))
+
+    def test_it_strips_the_descriptors_a_company_drops_from_its_own_slug(self):
+        self.assertIn("juniper", self.dc.shortened("Juniper Networks"))
+        self.assertIn("coconut", self.dc.shortened("Coconut Software"))
+
+    def test_nothing_to_strip_costs_nothing(self):
+        """The common case. A single-word name and a name carrying only a
+        legal suffix both produce no extra probe at all."""
+        self.assertEqual(self.dc.shortened("Shopify"), [])
+        self.assertEqual(self.dc.shortened("Trolley"), [])
+        self.assertEqual(self.dc.shortened("Tecsys Inc."), [])
+
+    def test_it_is_one_or_two_tokens_not_nine(self):
+        """Why this is affordable on the nightly mail run while tier 2 is
+        not: tier 2 adds nine embellishments, this adds the concatenated and
+        dashed form of one shorter name."""
+        for name in ("Safe Software", "Juniper Networks", "Coconut Software"):
+            self.assertLessEqual(len(self.dc.shortened(name)), 2, name)
+
+    def test_the_demo_account_case_is_produced_and_therefore_guarded(self):
+        """"Enterprise Solutions Inc" -> `enterprise`, which is a live
+        Recruitee demo board answering 200 with sample postings. The
+        generator does produce it; what must never happen is adding it."""
+        self.assertIn("enterprise",
+                      self.dc.shortened("Enterprise Solutions Inc"))
+
+    def test_the_honest_tokens_are_unchanged(self):
+        """variants() keeps its measured tiering: all twelve boards the mail
+        channel has found answered on tier 1, and this change must not add a
+        single request to that path."""
+        self.assertEqual(self.dc.variants("Safe Software", 1),
+                         ["safe-software", "safesoftware"])
+        self.assertNotIn("safe", self.dc.variants("Safe Software", 2))
+
+    def test_resolve_employer_probes_it_last_and_only_after_a_miss(self):
+        with open(os.path.join(HERE, "discover.py")) as fh:
+            body = fh.read()
+        self.assertIn("for tier in (1, 2, 3):", body)
+        self.assertIn("if tier > 1 and hits:", body)
+        self.assertIn("shortened(name) if tier == 3 else variants(name, tier)",
+                      body)
+
+    def test_a_shortened_hit_is_never_written_into_targets(self):
+        """The guard the _recruitee_note asks for, as a test rather than a
+        warning. --add writes `found`; a shortened hit lands in `maybe` and
+        is printed for a human to decide."""
+        with open(os.path.join(HERE, "discover.py")) as fh:
+            body = fh.read()
+        add = body.split("if a.add and found and tg is not None:")[1][:400]
+        self.assertIn("for s, t in found:", add)
+        self.assertNotIn("maybe", add)
+
+
 class TestTheAlertSaysSomethingStillTrue(unittest.TestCase):
     """What the alert tells you to do has to still be worth doing.
 

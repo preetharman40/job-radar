@@ -141,6 +141,55 @@ LEGAL_SUFFIX = re.compile(
     re.I)
 
 
+# Descriptive words a company drops from its OWN board slug. The exact
+# inverse of the tier-2 embellishments below, which append "software",
+# "labs" and "technologies" but never take them off - an asymmetry that cost
+# us a board. "Safe Software" is `safe` on Ashby, with four Canada-wide
+# DevOps reqs on it, and `discover.py --company "Safe Software"` reported no
+# hits for as long as the radar existed because it only ever tried
+# safesoftware and safe-software.
+#
+# This is the probe the file's own comment below warns about, so it is NOT
+# treated like the others: a stripped token is a GUESS AT A GENERIC WORD, and
+# generic words are what landed five Recruitee demo accounts in targets.json
+# (see _recruitee_note). So `shortened` is kept separate from `variants`,
+# probed only after the honest tokens come up empty, and a hit from it is
+# never added on the strength of the status code - it has to pass the same
+# title-overlap identity test that caught ashby/crux and greenhouse/bold
+# masquerading as other companies, or be confirmed by hand with --url.
+DESCRIPTOR_SUFFIX = re.compile(
+    r"[\s,]*\b(?:software|technologies|technology|labs|systems|solutions|"
+    r"group|holdings|digital|networks|industries|international|services|"
+    r"consulting|partners|ventures|analytics|interactive|studios)\b\.?[\s.]*$",
+    re.I)
+
+
+def shortened(name):
+    """-> board tokens for `name` with its trailing descriptor words removed.
+
+    Empty when stripping changes nothing, which is the common case. One or
+    two tokens otherwise - never the nine that tier 2 adds - so paying for
+    this after a miss costs about four requests, not forty.
+    """
+    bare = name
+    while True:
+        cut = LEGAL_SUFFIX.sub("", bare).strip()
+        if cut == bare or not cut:
+            break
+        bare = cut
+    short = bare
+    while True:
+        cut = DESCRIPTOR_SUFFIX.sub("", short).strip()
+        if cut == short or not cut:
+            break
+        short = cut
+    if short.lower() == bare.lower():
+        return []
+    out = {re.sub(r"[^a-z0-9]+", "", short.lower()),
+           re.sub(r"[^a-z0-9]+", "-", short.lower()).strip("-")}
+    return sorted(x for x in out if 2 < len(x) < 40)
+
+
 def variants(name, tier=1):
     """Board-token guesses for a company name, likeliest tier first.
 
@@ -543,10 +592,19 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     # own adapter, which is the one that has to agree with what the sweep will
     # see. One expensive call per employer instead of up to 36.
     hits, done = [], set()
-    for tier in (1, 2):
-        if tier == 2 and (hits or not tier2):
+    for tier in (1, 2, 3):
+        if tier > 1 and hits:
             break
-        pairs = [(p, t) for t in variants(name, tier) for p in PROBES
+        # Tier 2 is ~80% of a miss's requests and the nightly caller declines
+        # it. Tier 3 is NOT gated the same way: stripping a descriptor yields
+        # one or two tokens where tier 2 adds nine, so it costs about four
+        # requests on an employer nobody could resolve anyway - and here it is
+        # safe to pay for, because this caller has mailed titles and the
+        # title-overlap test below decides identity rather than the token.
+        if tier == 2 and not tier2:
+            continue
+        cands = shortened(name) if tier == 3 else variants(name, tier)
+        pairs = [(p, t) for t in cands for p in PROBES
                  if t not in have.get(p, ()) and (p, t) not in done]
         done |= set(pairs)
         with cf.ThreadPoolExecutor(8) as ex:
@@ -800,7 +858,30 @@ def main():
                 if n:
                     print(f"  HIT {s:12} {t:22} {n} postings")
                     found.append((s, t))
+        # Only after the honest tokens come up empty, and never added on the
+        # strength of answering: a stripped token is a guess at a generic word.
+        # Printed with its titles because that is what makes it decidable in
+        # one glance - "DevOps III, FME Flow" on `safe` is Safe Software, while
+        # "Senior Marketer (Sample)" on `enterprise` is a Recruitee demo.
+        maybe = []
         if not found:
+            spairs = [(src, v) for name in a.company for v in shortened(name)
+                      for src in PROBES]
+            if spairs:
+                with cf.ThreadPoolExecutor(8) as ex:
+                    for (s, t), n in zip(spairs, ex.map(scan, spairs)):
+                        if n:
+                            maybe.append((s, t, n))
+            for s, t, n in maybe:
+                print(f"  MAYBE {s:10} {t:22} {n} postings "
+                      f"(name shortened - NOT added, confirm it is the right "
+                      f"company)")
+                for title in [j.get("title", "")
+                              for j in (board_postings(s, t) or [])][:6]:
+                    print(f"           - {title[:66]}")
+                print(f"           confirm: discover.py --url <careers page>, "
+                      f"or add {s}/{t} by hand")
+        if not found and not maybe:
             print("  No hits. The company is probably on Workday/iCIMS/Taleo/Phenom -\n"
                   "  run: discover.py --url <their careers page>")
         if a.add and found and tg is not None:

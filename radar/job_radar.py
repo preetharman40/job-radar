@@ -604,12 +604,44 @@ PROV_RE = {k: _word_re(v) for k, v in PROVINCES.items()}
 PROV_CODE = re.compile(r"[,(/]\s*(AB|ON|BC|QC|MB|SK|NS|NB|NL|PE)\b")
 
 
+# A province can be named in order to EXCLUDE it, and reading that as a
+# location inverts the posting's meaning. Safe Software files four Canada-wide
+# DevOps reqs as "Canada Wide - Excluding Quebec", which this function used to
+# report as {"QC"} - the one province they cannot be done from. The cost is
+# both ways and both silent: `--province ON` dropped all four, because their
+# province set was non-empty and did not intersect, while `--province QC`
+# offered them up. An empty set is the right answer for a country-wide
+# posting, and main() already keeps a job whose set is empty under every
+# province filter.
+EXCLUDE_RE = re.compile(
+    r"\b(?:excluding|excludes|exclude|excl\.?|except(?:\s+for)?|"
+    r"outside(?:\s+of)?|other\s+than|but\s+not|not\s+in)\b", re.I)
+# Where an exclusion clause stops. Deliberately NOT the comma: boards write
+# "excluding Quebec, Alberta" and both are excluded, so a comma continues the
+# clause. A slash, semicolon, pipe or closing bracket starts a new location -
+# "British Columbia / Canada Wide - Excluding Quebec" has to keep its BC.
+EXCLUDE_END = re.compile(r"[/;)|]")
+
+
+def _province_hits(s):
+    return ({k for k, rx in PROV_RE.items() if rx.search(s)}
+            | set(PROV_CODE.findall(s.upper())))
+
+
 def provinces_of(loc):
-    """Every Canadian province a posting names. Empty = remote or unclear."""
+    """Every Canadian province a posting names. Empty = remote or unclear.
+
+    A province named inside an "excluding ..." clause is subtracted rather
+    than collected, so a Canada-wide posting comes back empty instead of
+    pinned to the province it rules out.
+    """
     if not loc:
         return set()
-    out = {k for k, rx in PROV_RE.items() if rx.search(loc)}
-    out |= set(PROV_CODE.findall(loc.upper()))
+    out = _province_hits(loc)
+    for m in EXCLUDE_RE.finditer(loc):
+        tail = loc[m.end():]
+        stop = EXCLUDE_END.search(tail)
+        out -= _province_hits(tail[:stop.start()] if stop else tail)
     return out
 
 
