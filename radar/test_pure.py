@@ -2732,6 +2732,30 @@ class TestABoardSlugShorterThanItsCompanyName(unittest.TestCase):
         self.assertIn("shortened(name) if tier == 3 else variants(name, tier)",
                       body)
 
+    def test_the_identity_test_picks_the_board_not_the_posting_count(self):
+        """`safe` answers on Ashby with 25 postings and on Lever with 16, and
+        the Lever board is a different company. Taking the biggest board and
+        stopping there returns "unverified" and throws the right one away
+        unexamined - and with tier 3 probing deliberately generic tokens,
+        that collision is the expected case rather than a curiosity. So the
+        hits are walked in size order until a mailed title confirms one."""
+        with open(os.path.join(HERE, "discover.py")) as fh:
+            body = fh.read()
+        self.assertIn("for _n, p, t in hits[:3]:", body)
+        self.assertIn("if mt:", body)
+        self.assertIn("break", body)
+
+    def test_a_board_we_already_poll_reads_as_already_not_as_a_lookalike(self):
+        """The wart this change left behind until it was measured. ashby/safe
+        went into targets.json, so the probe correctly skipped it as one we
+        have - and then reported "Safe Software" as a live board whose mailed
+        title is missing, against lever/safe, a different company. A board we
+        poll has to match on the SHORT token too, or the nightly report
+        recommends checking a lookalike for a job already covered."""
+        with open(os.path.join(HERE, "inbox.py")) as fh:
+            body = fh.read()
+        self.assertIn("dc.variants(name, 1) + dc.shortened(name)", body)
+
     def test_a_shortened_hit_is_never_written_into_targets(self):
         """The guard the _recruitee_note asks for, as a test rather than a
         warning. --add writes `found`; a shortened hit lands in `maybe` and

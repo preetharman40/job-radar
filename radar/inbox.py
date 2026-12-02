@@ -736,8 +736,18 @@ def report_employers(employers, targets_path, add=False, conn=None,
 
     for name in sorted(employers):
         # Already polled under one of its own name tokens - nothing to find.
+        # dc.shortened is in here for the same reason it is in the probe: a
+        # board token can be SHORTER than the company name. ashby/safe is in
+        # targets.json and polled every sweep, but "Safe Software" matched
+        # neither _names() nor variants(name, 1), so this employer was
+        # re-probed every night and reported as "live board, but the mailed
+        # title is not on it" - against lever/safe, a DIFFERENT company, since
+        # the real board had been filtered out of the candidates as one we
+        # already have. A board we poll must read as "already", or the report
+        # recommends checking a lookalike for a job already covered.
         if (_names(name) & polled
-                or any(t in have.get(p, ()) for t in dc.variants(name, 1)
+                or any(t in have.get(p, ())
+                       for t in dc.variants(name, 1) + dc.shortened(name)
                        for p in dc.PROBES)):
             results.append(("already", name, None, None, 0, None))
             _resolve(name, "already", None, None, None, None)
@@ -1034,6 +1044,18 @@ def main():
                     help="probe at most N new employers this run")
     ap.add_argument("--employer-deep", action="store_true",
                     help="also try embellished name variants (4x the requests)")
+    # The cache re-probes a MISS after 60 days, which is right for "this
+    # company may have a board next quarter" and wrong after the RESOLVER
+    # improves: on 2026-12-02 discover.py learned to try a slug shorter than
+    # the company name, and 51 of the 308 dead-cached employers carry a
+    # strippable descriptor - they would have waited out the 60 days to find
+    # out. 0 re-probes every cached miss now. Pair it with --employer-limit:
+    # 308 names at four ATS hosts in one run is the unpaced burst that earned
+    # a 429 from Ashby during an earlier expansion pass.
+    ap.add_argument("--employer-stale-days", type=int, default=60,
+                    metavar="N", help="re-probe a cached employer MISS after "
+                    "N days (0 = re-probe every miss now, use with "
+                    "--employer-limit)")
     a = ap.parse_args()
     if a.add_boards:
         a.boards = True
@@ -1200,7 +1222,8 @@ def main():
         emp_md, resolved = report_employers(employers, jr.TARGETS,
                                             add=a.add_employer_boards,
                                             conn=conn, limit=a.employer_limit,
-                                            deep=a.employer_deep)
+                                            deep=a.employer_deep,
+                                            stale_days=a.employer_stale_days)
 
     # THE EXPIRY FIX, and it is not what it first looks like.
     #

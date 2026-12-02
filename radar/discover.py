@@ -622,13 +622,33 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     # Prefer the board with the most postings when a name answers on more than
     # one platform: a company that migrated ATS often leaves the old token
     # answering with a handful of stale reqs.
+    # Most postings first, but NOT most postings only: when one token answers
+    # on several platforms the biggest board can be the wrong company, and
+    # taking it on size alone throws the right one away unexamined. `safe`
+    # answers on Ashby with 25 postings and on Lever with 16, and the Lever
+    # board belongs to someone else - today Ashby wins on count, which is
+    # luck, not a rule. Tier 3 probes deliberately generic tokens, so this
+    # collision is now the expected case rather than a curiosity.
+    #
+    # So the identity test, not the posting count, picks the winner: walk the
+    # hits in size order and keep the first one a mailed title confirms. The
+    # cost is bounded and usually zero - one hit is the common case, and a
+    # second adapter read is only paid when the first candidate FAILS
+    # identity, which is exactly when it is worth paying.
     hits.sort(reverse=True)
-    _n, p, t = hits[0]
-    posts = board_postings(p, t) or []
-    if not posts:
-        return "dead", p, t, [], None
+    best = None
+    for _n, p, t in hits[:3]:
+        posts = board_postings(p, t) or []
+        if not posts:
+            best = best or ("dead", p, t, [], None)
+            continue
+        mt, bt = title_overlap(mail_titles, [j.get("title", "") for j in posts])
+        if mt:
+            break
+        best = best or ("unverified", p, t, posts, None)
+    else:
+        return best or ("dead", None, None, [], None)
     titles = [j.get("title", "") for j in posts]
-    mt, bt = title_overlap(mail_titles, titles)
     # title_match's second argument is the COMPANY, not the platform: it is
     # what decides is_vendor, and a vendor-family title only counts at a
     # vendor. The adapters set each posting's company to the board token, which
@@ -653,8 +673,6 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     matched = [x for x in posts
                if jr and jr.title_match(x.get("title", ""), co)[0]
                and jr.classify_location(x.get("location") or "")[1]] if jr else []
-    if not mt:
-        return "unverified", p, t, posts, None
     if not matched:
         return "no-target-roles", p, t, posts, (mt, bt)
     return "verified", p, t, posts, (mt, bt)
