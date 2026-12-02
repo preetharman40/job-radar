@@ -48,8 +48,26 @@ it holds 356 rows:
 
 The 308 are mostly enterprises on Workday, SuccessFactors, Taleo, Oracle or
 iCIMS, whose tenant simply cannot be guessed from a company name — AMD, CGI,
-Aptiv, AltaGas. Each of those needs one `discover.py --url <careers page>`
+Aptiv, AltaGas. Most of those need one `discover.py --url <careers page>`
 and nothing else will do it.
+
+**But 308 overstates the work by 21.** A `dead` row records that the *name
+probe* found nothing, and that stays true forever even after the board is
+added some other way. Measured 2026-12-02, 21 of the 308 are already polled
+under a tenant-based board — Alstom, Autodesk, BDO Canada, Borrowell,
+Broadridge, CI Financial, Livingston International, Paymentus, Proofpoint,
+Pythian, SimCorp, State Street and the nine added by the fingerprint pass.
+The real unresolved count is 287.
+
+Those 21 cost nothing: `_names(name) & polled` catches every one of them
+before a single request and reports them in the `already polled` bucket. The
+stale row is a reporting artefact, not wasted traffic, which is why it is
+left alone. Rewriting it to `already` would read better and introduce a trap —
+remove that board from `targets.json` later (as `lever/tsmg` and
+`lever/weloglobal` are due to be) and the guard stops firing while the cached
+row keeps its never-re-probe semantics, so the employer goes dark for good.
+The guard is the authority on "do we already poll this"; the table is only a
+record of what probing found.
 
 A miss is re-probed after `--employer-stale-days` (60), on the reasoning that
 a company without a board today may have one next quarter.
