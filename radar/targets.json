@@ -17,9 +17,9 @@
     "_note": "platform -> {until, why, ceiling_per_run, ceiling_per_day}. We keep polling and the boards keep refusing; we agree not to be paged about it UNTIL the expiry, and only while the refusals stay inside the measured ceilings. Anything missing, malformed or expired means NOT accepted, i.e. the alert fires. This is the one suppression whose failure mode is silence, so it is the most constrained: see accepted_refusals in job_radar.py.",
     "workday": {
       "until": "2026-12-28T13:00:00Z",
-      "why": "Cloudflare serves a bot challenge (cf-mitigated: challenge) with status 429 on 41 of 50 tenants. Proven not to be a throttle: a single isolated request with no concurrency is challenged, and 3 sequential attempts against RBC were challenged 3 times while Alberta Energy Regulator answered 200 three times. Nothing on this side clears it and passing it would mean forging a browser. Footprint already cut 69% by _cadence and 3x by not retrying 4xx. Decision 2026-11-21: live with the reduced coverage - 79% of Workday's 219 digest jobs come from these wd3 tenants (TD 38, RBC 26, BMO 22), so dropping them would cost the most productive employers in the radar. Ceilings count ERROR LINES, not requests. Both counters read the digest text rather than the wire - cronwrap.sh and ratecheck.py regex `HTTP Error 429` out of a lane log - and the sweep appends exactly one error line per task, however many requests that task made behind it. A fully dark run is therefore one line per task: 50 tenants x 1 task each = 50, and 4 cadence hours x 2 daily-lane runs an hour (:07 and :37) = 8 polls, so 400 in a fully dark day. These numbers have been wrong in both directions. 2026-11-22: 500 and 5,000, sized from the worst observed day (467) - the lucky case, because the challenge is per request, so the real worst case at the then-current 13 tasks per tenant was 650 and a dark day would have breached the envelope and fired exactly the alert this entry exists to suppress. 2026-11-24: raised to 700 and 5,600 as 50 tenants x 14 REQUESTS - but no counter has ever counted requests, and the same day's read change collapsed 13 tasks per tenant to 1, so the counter's own maximum fell to 50 per run while the ceiling stood at 700. An unreachable ceiling is worse than a low one: nothing can breach it, so the config reads as bounded while the alert is dead - the exact silence this entry is most constrained against. Measured 2026-11-24 19:07 CST under the new read: 28 lines for 28 fully dark tenants, behind roughly 392 actually-refused requests, which is why the line count must not be read as a request count or as an improvement on the 456 of 2026-11-22. Both ends are now derived in selftest from adapters.expand over this file's own board list, and the check is a WINDOW - at least the worst case, under twice it - so a ceiling can fall behind neither the board list nor the task fan-out, in either direction. A breach now means something genuinely new: more tenants, or the keyword fan-out coming back. RENEWED 2026-11-28 for 30 days, to 12-28 (a Monday 07:00 CST, so the alert lands on a weekday with board_health's 06:50 run beside it, not on a Saturday). Renewed on four days of data under the full-board read rather than on the condition being old: 208 lines on 11-25, 246 on 11-26, 220 on 11-27, worst runs 33, 38 and 34 against a ceiling of 50, with about 12 of 50 tenants read in full each run. Flat, inside the bounds, and unchanged since 11-21. 30 days is the longest selftest permits (MAX_ACCEPT_DAYS) and the right length now that the ceilings are derived rather than typed: the DATE is no longer what makes this safe, the ceilings are, and a 3-day review date only reproduces the conversation that set it. What a breach would now mean: more tenants, the keyword fan-out coming back, or the challenge spreading past the 38 tenants it currently holds. Review when this expires.",
-      "ceiling_per_run": 50,
-      "ceiling_per_day": 400
+      "why": "Cloudflare serves a bot challenge (cf-mitigated: challenge) with status 429 on 41 of 50 tenants. Proven not to be a throttle: a single isolated request with no concurrency is challenged, and 3 sequential attempts against RBC were challenged 3 times while Alberta Energy Regulator answered 200 three times. Nothing on this side clears it and passing it would mean forging a browser. Footprint already cut 69% by _cadence and 3x by not retrying 4xx. Decision 2026-11-21: live with the reduced coverage - 79% of Workday's 219 digest jobs come from these wd3 tenants (TD 38, RBC 26, BMO 22), so dropping them would cost the most productive employers in the radar. Ceilings count ERROR LINES, not requests. Both counters read the digest text rather than the wire - cronwrap.sh and ratecheck.py regex `HTTP Error 429` out of a lane log - and the sweep appends exactly one error line per task, however many requests that task made behind it. A fully dark run is therefore one line per task: 57 tenants x 1 task each = 57, and 4 cadence hours x 2 daily-lane runs an hour (:07 and :37) = 8 polls, so 456 in a fully dark day. Was 50/400 at 50 tenants until 2026-12-02, when seven more were resolved from their employers' own careers pages - which is the check working as designed: selftest derives both ends from the board list, so adding a tenant fails the suite until the ceiling is moved with it rather than silently outgrowing it. These numbers have been wrong in both directions. 2026-11-22: 500 and 5,000, sized from the worst observed day (467) - the lucky case, because the challenge is per request, so the real worst case at the then-current 13 tasks per tenant was 650 and a dark day would have breached the envelope and fired exactly the alert this entry exists to suppress. 2026-11-24: raised to 700 and 5,600 as 50 tenants x 14 REQUESTS - but no counter has ever counted requests, and the same day's read change collapsed 13 tasks per tenant to 1, so the counter's own maximum fell to 50 per run while the ceiling stood at 700. An unreachable ceiling is worse than a low one: nothing can breach it, so the config reads as bounded while the alert is dead - the exact silence this entry is most constrained against. Measured 2026-11-24 19:07 CST under the new read: 28 lines for 28 fully dark tenants, behind roughly 392 actually-refused requests, which is why the line count must not be read as a request count or as an improvement on the 456 of 2026-11-22. Both ends are now derived in selftest from adapters.expand over this file's own board list, and the check is a WINDOW - at least the worst case, under twice it - so a ceiling can fall behind neither the board list nor the task fan-out, in either direction. A breach now means something genuinely new: more tenants, or the keyword fan-out coming back. RENEWED 2026-11-28 for 30 days, to 12-28 (a Monday 07:00 CST, so the alert lands on a weekday with board_health's 06:50 run beside it, not on a Saturday). Renewed on four days of data under the full-board read rather than on the condition being old: 208 lines on 11-25, 246 on 11-26, 220 on 11-27, worst runs 33, 38 and 34 against a ceiling of 50, with about 12 of 50 tenants read in full each run. Flat, inside the bounds, and unchanged since 11-21. 30 days is the longest selftest permits (MAX_ACCEPT_DAYS) and the right length now that the ceilings are derived rather than typed: the DATE is no longer what makes this safe, the ceilings are, and a 3-day review date only reproduces the conversation that set it. What a breach would now mean: more tenants, the keyword fan-out coming back, or the challenge spreading past the 38 tenants it currently holds. Review when this expires.",
+      "ceiling_per_run": 57,
+      "ceiling_per_day": 456
     }
   },
   "_cadence": {
@@ -238,6 +238,7 @@
     "wizinc",
     "workleap",
     "yugabyte",
+    "zafinlabsamericasinc",
     "zoominfo",
     "zscaler",
     "zuora"
@@ -455,6 +456,48 @@
     "swtch-energy"
   ],
   "workday": [
+    {
+      "name": "AltaGas",
+      "tenant": "wgl",
+      "cluster": "wd5",
+      "site": "AltaGas"
+    },
+    {
+      "name": "BCAA",
+      "tenant": "bcaa",
+      "cluster": "wd3",
+      "site": "bcaacareers"
+    },
+    {
+      "name": "Cineplex",
+      "tenant": "cineplex",
+      "cluster": "wd3",
+      "site": "Cineplex"
+    },
+    {
+      "name": "Merative",
+      "tenant": "merative",
+      "cluster": "wd12",
+      "site": "External_Career_Site"
+    },
+    {
+      "name": "OLG",
+      "tenant": "olg",
+      "cluster": "wd3",
+      "site": "Careers"
+    },
+    {
+      "name": "Plusgrade",
+      "tenant": "plusgrade",
+      "cluster": "wd10",
+      "site": "Plusgrade_External_Site"
+    },
+    {
+      "name": "Simpro Software",
+      "tenant": "simpro",
+      "cluster": "wd3",
+      "site": "Simpro_External_Careers"
+    },
     {
       "name": "RBC",
       "tenant": "rbc",
@@ -1046,6 +1089,7 @@
     "AristaNetworks",
     "Artelia",
     "Ayming",
+    "BantrelCo",
     "BEUMERGroup1",
     "CDPROJEKTRED",
     "CRB",
@@ -1073,6 +1117,7 @@
     "HMGroup",
     "HitachiSolutions",
     "IFS1",
+    "Intelerad",
     "InternationalDairyQueen",
     "JobMobz1",
     "JobsForHumanity",
@@ -1175,6 +1220,7 @@
       "country": "CAN"
     }
   ],
+  "_careers_fingerprint_note": "2026-12-02. 305 employers sat in employer_board as `dead` - named in job-alert mail, no board findable from the NAME. A name probe cannot reach a tenant-based ATS, so the only way in is the employer's own careers page. Triage first: 14 of the 305 are already polled and the cache row is merely stale, and 85 are staffing agencies or system integrators (Robert Half, Hays, Randstad, Actalent, TCS, Infosys, Cognizant, Capgemini, CGI...) which post clients' roles, mostly US/India, and whose own boards are for recruiters - dropped deliberately, do not re-add them. That leaves 206 real employers; 48 were fingerprinted in this pass by guessing the domain and trying /careers, /en/careers, /jobs, /about/careers. 32 answered, but 17 of those matched only `sitemap-fallback`, which means robots.txt listed a sitemap and NOT that an ATS was found - ARC Resources, Cenovus, CMG, DIRTT, Nureva, Clio, Leap Tools, Tecsys, Sherweb, Tangerine, Keyfactor, Objectway, TitanFile all land there and need their XHR read by hand (manual_check.md). ADDED, 10 boards: workday AltaGas (wgl/wd5), BCAA (bcaa/wd3), Cineplex (cineplex/wd3), Merative (merative/wd12), OLG (olg/wd3), Plusgrade (plusgrade/wd10), Simpro (simpro/wd3), all seven read off the careers page itself so the URL shape is authoritative; smartrecruiters Intelerad (21 postings) and BantrelCo (13 - note the token is BantrelCo, bare `Bantrel` returns 0); greenhouse zafinlabsamericasinc (25 - the token is nothing like the company name and came out of the page HTML). First sweep of the ten returned Cloud Operations Engineer II at Zafin scoring 61 and Site Reliability Specialist II at Intelerad scoring 51. NOT ADDED and why, so nobody re-walks this: SECURE is iCIMS (robots.txt Disallow: /, same basis as the Porter and Kinaxis exclusions); WestJet is Dayforce and Kongsberg Geospatial is ADP WorkforceNow, neither of which has an adapter - WestJet makes Dayforce the second employer waiting on one, after Questrade; CNRL is Oracle ORC but needs the fa host and siteNumber, and an unvalidated siteNumber is a known silent-success trap; PayByPhone embeds Greenhouse with the token absent from the page (gh_jid only) and also carries bamboohr/paybyphone, for which there is no adapter; Trackunit is Teamtailor but the region segment is not in the page and both trackunit.teamtailor.com and trackunit.na.teamtailor.com return 0 - per _teamtailor_note the base must be copied from a real posting URL. 16 of the 48 showed no ATS signature on any path: Certarus, Trans Mountain, Saturn Oil, Nutrien, Ambyint, Pandell, Helcim, Amii, Graham, Index Exchange, Xanadu, Survalent, Lone Wolf, Dye & Durham, MDA Space, Enverus, GuestTek - either a custom careers page or a domain guess that missed. 158 real employers remain unfingerprinted.",
   "_recruitee_note": "Emptied 2026-10-19 after probing all 14. Five were Recruitee DEMO accounts, not the companies they appear to name: accenture, ashley, education, google and ey all returned a posting literally titled 'Senior Marketer (Sample)', and coursera returned 'Job 1'. harvest.py's name-variant probing found them because {name}.recruitee.com answers HTTP 200 with sample data for common words - a silent-success false positive, same class as SmartRecruiters' totalFound: 0. The other nine (automation, change, enterprise, hybrid, phase, context, fastepp, legal, plus the vanity-domain accounts) were real but Dutch, German and Danish, with zero Canada postings. fast.json had already selected none of them. WARNING: discover.py --company and harvest.py both probe recruitee, so re-running either with --add will re-introduce these. Check any recruitee hit for 'Sample' in the titles before adding it.",
   "_confluent_note": "ashby/confluent removed 2026-10-20. The board is NOT dead and the token is NOT wrong: Ashby's GraphQL returns a jobBoard object with jobPostings: [] for 'confluent', while a bogus name returns jobBoard: null - so the board still exists and is deliberately empty. Confluent was acquired by IBM and rebuilt its careers site as careers.confluent.io, a div-based Next.js page that still uses Ashby posting UUIDs (e.g. /jobs/job/f60bba87-9470-4238-bf6f-dce1b4da8006 is a URL this radar once held as jobs.ashbyhq.com/confluent/f60bba87-...), but every posting is now unlisted on the public Ashby board, so no ATS adapter can enumerate them. Last Ashby posting seen 2026-10-12. It produced 0 rows in seen/tracked_live/dismissed across the radar's whole history, and its 17 current reqs are all Senior/Staff/Principal SWE and PM. To poll it you would need an html target for careers.confluent.io/jobs, but fetch_html's GEN_ROW is <tr>-only and that page is divs - it would return 0 silently. WARNING: discover.py --company will fingerprint confluent.io as Ashby and re-add this token; it will read as live-but-empty forever, same false-signal class as the recruitee demo boards.",
   "_integrate_note": "lever/integrate became rippling/integratecom-inc on 2026-10-20. Integrate migrated ATS: the old lever token now 404s on individual postings and returns [] for the board, while integrate.com/company/careers embeds ats.rippling.com/embed/integratecom-inc/jobs. The new token returns exactly 7 postings - the same count as lever/integrate's best_count of 7 - which is what confirms it is the same board and not a lookalike. All 7 are India or Remote (India); it has produced 0 matches in seen/tracked_live/dismissed, so this swap keeps the board honest rather than expecting matches from it.",
