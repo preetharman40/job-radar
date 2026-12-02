@@ -155,6 +155,41 @@ class TestTitleMatch(unittest.TestCase):
         self.assertGreaterEqual(jr.title_match("DevOps Engineer", "x")[0],
                                 jr.title_match("Cloud Operations", "x")[0])
 
+    # The separator between "cloud" and "ops" is optional, because boards
+    # spell the job all four ways and the rule used to require a space.
+    # Found 2026-12-02 on smartrecruiters/LGIHealthcareSolutionsSanteInc,
+    # whose "CloudOps Expert" scored 0 on a board the radar had just added -
+    # the same class of gap the devops rule already handles with dev[\s-]?ops.
+    # Measured over 12,808 fast-lane titles, the widening admits 0 extra, so
+    # it costs nothing; these tests are what stop the space creeping back in.
+    CLOUD_OPS_SPELLINGS = ("CloudOps Expert", "Cloud Ops Engineer",
+                           "Cloud-Ops Specialist", "Cloud Operations Engineer",
+                           "Cloud Operations Engineer II")
+
+    def test_every_spelling_of_cloud_ops_scores_the_same(self):
+        for title in self.CLOUD_OPS_SPELLINGS:
+            with self.subTest(title=title):
+                tier, family = jr.title_match(title, "x")
+                self.assertEqual((tier, family), (3, "devops"))
+
+    # The boundary is what keeps the widening free. Without \bcloud the first
+    # of these matches inside "iCloud", and without the (operations|ops)
+    # alternation the rest match on any word starting "op".
+    CLOUD_OPS_NON_MATCHES = ("iCloud Operations", "Cloud Optimization Lead",
+                             "Cloudy Ops", "Cloud Opportunity Manager")
+
+    def test_the_widened_cloud_rule_still_refuses_near_misses(self):
+        for title in self.CLOUD_OPS_NON_MATCHES:
+            with self.subTest(title=title):
+                self.assertEqual(jr.title_match(title, "x"), (0, None))
+
+    def test_the_vendor_gap_form_survived_the_widening(self):
+        """The rule has two halves and only the first was changed; the
+        second is what rescues a product name sitting between the words."""
+        self.assertEqual(
+            jr.title_match("VMware Cloud Foundation (VCF) Operations Engineer",
+                           "x"), (3, "devops"))
+
 
 class TestLevelOf(unittest.TestCase):
     CASES = [("DevOps Engineer", "mid"), ("Senior DevOps Engineer", "senior"),

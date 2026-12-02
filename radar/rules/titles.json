@@ -95,9 +95,16 @@
         "their product name there: \"VMware Cloud Foundation (VCF) Operations",
         "Engineer\". Admits 0 extra postings in the 56,524-posting snapshot, so",
         "the widening is free - the title it rescues came through alert mail from",
-        "a board the radar does not poll."
+        "a board the radar does not poll.",
+        "The separator is optional for the same reason it is in the devops rule",
+        "one tier up: boards write \"CloudOps Expert\" as one word, and",
+        "\\bcloud\\s+ops\\b cannot reach it. Measured 2026-12-02 over 12,808",
+        "titles from the 100 fast-lane boards, cloud[\\s-]?ops admits 0 extra",
+        "titles over cloud\\s+ops - the widening is free. The title it rescues",
+        "is at smartrecruiters/LGIHealthcareSolutionsSanteInc, which is not in",
+        "the fast lane, which is why it is absent from the corpus too."
       ],
-      "re": "\\bcloud\\s+(operations|ops)\\b|\\bcloud\\b[a-z0-9\\s()&./-]{0,26}\\boperations?\\s+engineer",
+      "re": "\\bcloud[\\s-]?(operations|ops)\\b|\\bcloud\\b[a-z0-9\\s()&./-]{0,26}\\boperations?\\s+engineer",
       "tier": 3,
       "family": "devops"
     },
