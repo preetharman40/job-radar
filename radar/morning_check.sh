@@ -23,6 +23,15 @@
 set -uo pipefail
 cd "$(dirname "$0")"
 DAYS="${1:-1}"
+# The window is positional, not --days. Typing the flag form used to sail
+# through: logq.py rejected it, section 1 printed "last --daysd", and section
+# 8 crashed on float("--days") - three different symptoms for one typo, and a
+# VERDICT that said something above needs a look without saying what.
+case "$DAYS" in
+  ''|*[!0-9.]*|*.*.*)
+    echo "usage: $(basename "$0") [DAYS]   (a number, positional - not --days)" >&2
+    exit 2 ;;
+esac
 bad=0
 
 echo "================ job radar: $(date '+%Y-%m-%d %H:%M %Z') ================"
@@ -112,31 +121,24 @@ echo "---- 8. boards the mail lane added itself ----"
 # SRE board sat uncommitted for days looking like an unexplained change on
 # main. Informational: it never sets `bad`, because a board being added is the
 # lane working, not a fault.
-if [ -s boards_added.log ]; then
-  python3 - "$DAYS" <<'EOJ'
+#
+# The walk lives in discover.journal_rows, which owns the journal, because it
+# has to read the rotated generations too: boards_added.log is rotated weekly
+# with every other *.log, so the reader this replaced reported "none recorded
+# yet" every Sunday morning for the whole preceding week.
+python3 - "$DAYS" <<'EOJ'
 import sys
-from datetime import datetime, timedelta, timezone
+sys.path.insert(0, ".")
+import discover
 days = float(sys.argv[1])
-cut = datetime.now(timezone.utc) - timedelta(days=days)
-rows = []
-with open("boards_added.log") as fh:
-    for line in fh:
-        head, _, rest = line.partition(" ")
-        if not rest:
-            continue
-        try:
-            ts = datetime.fromisoformat(head.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if ts >= cut:
-            rows.append(line.rstrip())
-print(f"  {len(rows)} added in the last {days:g}d" + (":" if rows else ""))
-for r in rows[-10:]:
-    print(f"    {r}")
+rows = discover.journal_rows(days)
+if not rows:
+    print("  none recorded yet")
+else:
+    print(f"  {len(rows)} added in the last {days:g}d:")
+    for r in rows[-10:]:
+        print(f"    {r}")
 EOJ
-else
-  echo "  none recorded yet"
-fi
 if ! git -C .. diff --quiet -- radar/targets.json 2>/dev/null; then
   echo "  !! targets.json has uncommitted board additions - commit when convenient"
 fi

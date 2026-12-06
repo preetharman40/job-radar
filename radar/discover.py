@@ -15,6 +15,8 @@ what its public JSON endpoint is, including platforms this radar can't poll yet
 
 import argparse
 import concurrent.futures as cf
+import glob
+import gzip
 import json
 import os
 import re
@@ -24,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGETS = os.path.join(HERE, "targets.json")
@@ -736,6 +738,57 @@ def _journal(added):
     except OSError as e:
         print(f"  !! could not write {JOURNAL} ({e}) - the board(s) WERE "
               f"still added to targets.json", file=sys.stderr)
+
+
+def journal_rows(days):
+    """Journal lines newer than `days`, oldest first, across every generation.
+
+    boards_added.log matches the `*.log` stanza in logrotate.conf, so it is
+    rotated weekly at 03:17 Sunday with copytruncate - the live file is
+    emptied and the week moves to boards_added.log-YYYY-MM-DD. A reader that
+    opens only the live file therefore goes blind to the entire previous week
+    every Sunday morning, which is the one morning it is most likely to have
+    something to say.
+
+    That is not hypothetical: on 2026-12-06 the rotation hid lever/numeris and
+    greenhouse/opentable, both added by the inbox lane the day before, while
+    the "uncommitted board additions" warning below them still fired - so the
+    check reported an unexplained change to targets.json and had the
+    explanation sitting in a file it declined to open. logq._sources() already
+    solved exactly this for events.jsonl, and its docstring says why; this is
+    the same walk, and it lives here because discover.py owns the journal.
+
+    Lines are deduplicated on their full text. copytruncate leaves a
+    microsecond window between the copy and the truncate in which a line can
+    land in both generations, and a board reported twice reads as the lane
+    having added it twice.
+    """
+    cut = datetime.now(timezone.utc) - timedelta(days=float(days))
+    srcs = [JOURNAL] if os.path.exists(JOURNAL) else []
+    srcs += sorted(glob.glob(JOURNAL + "-*"))
+    rows, seen = [], set()
+    for path in srcs:
+        opener = gzip.open if path.endswith(".gz") else open
+        try:
+            fh = opener(path, "rt", errors="replace")
+        except OSError as e:
+            print(f"  !! cannot read {path} ({e})", file=sys.stderr)
+            continue
+        with fh:
+            for line in fh:
+                line = line.rstrip()
+                head, _, rest = line.partition(" ")
+                if not rest:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(head.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if ts >= cut and line not in seen:
+                    seen.add(line)
+                    rows.append((ts, line))
+    rows.sort(key=lambda r: r[0])
+    return [line for _, line in rows]
 
 
 def add_boards(targets_path, found):

@@ -24,6 +24,7 @@ Standard library only - unittest, no pytest.
 """
 import contextlib
 import glob
+import gzip
 import io
 import json
 import os
@@ -3113,10 +3114,150 @@ class TestBoardJournal(unittest.TestCase):
         self.assertIn("boards_added.log", mc)
         self.assertIn("targets.json has uncommitted board additions", mc)
 
+    # -- rotation ----------------------------------------------------------
+    # boards_added.log matches the *.log stanza in logrotate.conf: weekly,
+    # copytruncate, dateext. The first reader opened the live file only, so
+    # on 2026-12-06 - a Sunday, 03:17 rotation - section 8 printed "none
+    # recorded yet" while lever/numeris and greenhouse/opentable, added the
+    # day before, sat in boards_added.log-2026-12-06 one directory listing
+    # away. The uncommitted-targets warning fired underneath it with nothing
+    # to explain it.
+
+    def _write(self, suffix, lines, gz=False):
+        path = self.dc.JOURNAL + suffix
+        opener = gzip.open if gz else open
+        with opener(path, "wt") as fh:
+            for l in lines:
+                fh.write(l + "\n")
+        return path
+
+    @staticmethod
+    def _stamp(days_ago):
+        return (datetime.now(timezone.utc)
+                - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_the_sunday_rotation_no_longer_hides_the_week(self):
+        """The exact 2026-12-06 shape: live file truncated to nothing, the
+        week's additions in the dated generation beside it."""
+        self._write("", [])                             # truncated, 0 bytes
+        self._write("-2026-12-06", [
+            f"{self._stamp(1)} lever/numeris added by inbox.py",
+            f"{self._stamp(1)} greenhouse/opentable added by inbox.py"])
+        rows = self.dc.journal_rows(7)
+        self.assertEqual(len(rows), 2)
+        self.assertIn("lever/numeris", rows[0])
+        self.assertIn("greenhouse/opentable", rows[1])
+
+    def test_a_compressed_generation_is_read_too(self):
+        """delaycompress means only the newest generation is plaintext; every
+        older one is .gz, and 12 of them are kept."""
+        self._write("-2026-11-29.gz",
+                    [f"{self._stamp(3)} lever/baselane added by inbox.py"],
+                    gz=True)
+        self.assertEqual(len(self.dc.journal_rows(7)), 1)
+
+    def test_a_line_in_two_generations_is_reported_once(self):
+        """copytruncate leaves a window in which a write can land in both the
+        copy and the truncated original. A board listed twice reads as the
+        lane having added it twice."""
+        line = f"{self._stamp(1)} ashby/redis added by inbox.py"
+        self._write("", [line])
+        self._write("-2026-12-06", [line])
+        self.assertEqual(self.dc.journal_rows(7), [line])
+
+    def test_rows_come_back_oldest_first_across_generations(self):
+        """glob order is by filename, so a generation can hold rows older
+        than ones already collected from the live file."""
+        self._write("", [f"{self._stamp(1)} greenhouse/new added by inbox.py"])
+        self._write("-2026-11-29.gz",
+                    [f"{self._stamp(5)} greenhouse/old added by inbox.py"],
+                    gz=True)
+        rows = self.dc.journal_rows(30)
+        self.assertEqual([r.split()[1] for r in rows],
+                         ["greenhouse/old", "greenhouse/new"])
+
+    def test_the_window_still_bounds_what_is_reported(self):
+        """Reading 12 generations must not turn --days into a no-op."""
+        self._write("-2026-11-29.gz",
+                    [f"{self._stamp(40)} greenhouse/ancient added by inbox.py",
+                     f"{self._stamp(2)} greenhouse/recent added by inbox.py"],
+                    gz=True)
+        rows = self.dc.journal_rows(7)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("greenhouse/recent", rows[0])
+
+    def test_an_unreadable_generation_does_not_lose_the_others(self):
+        self._write("", [f"{self._stamp(1)} lever/good added by inbox.py"])
+        bad = self._write("-2026-12-06", ["x"])
+        os.chmod(bad, 0o000)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rows = self.dc.journal_rows(7)
+        finally:
+            os.chmod(bad, 0o644)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("cannot read", err.getvalue())
+
+    def test_nothing_at_all_still_reads_as_nothing(self):
+        self.assertEqual(self.dc.journal_rows(7), [])
+
+    def test_morning_check_uses_the_shared_walk(self):
+        """Section 8 must not grow a second copy of the generation walk - a
+        duplicate of it is what went stale at the first rotation."""
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        sec = mc.split("8. boards the mail lane added itself")[1]
+        sec = sec.split("---- 9.")[0]
+        self.assertIn("discover.journal_rows", sec)
+        self.assertNotIn("open(", sec)
+
     def test_the_journal_lives_next_to_the_config_it_describes(self):
         fresh = _mod("dc2", "discover.py")
         self.assertEqual(os.path.dirname(fresh.JOURNAL),
                          os.path.dirname(fresh.TARGETS))
+
+
+class TestMorningCheckArgs(unittest.TestCase):
+    """The window is a positional day count. `--days 7` used to be accepted
+    silently and then misread three different ways - logq.py refused it,
+    the heading read "last --daysd", and section 8 raised ValueError on
+    float("--days"). The run ended on "something above needs a look" with
+    nothing above actually wrong."""
+
+    def _run(self, *args):
+        return subprocess.run(["./morning_check.sh", *args], cwd=HERE,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_flag_shaped_window_is_refused_before_any_work(self):
+        r = self._run("--days", "7")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("positional", r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        self.assertNotIn("lane activity", r.stdout)
+
+    def test_a_non_numeric_window_is_refused(self):
+        self.assertEqual(self._run("yesterday").returncode, 2)
+
+    def _guard(self, value):
+        """The guard alone, not the whole check - a valid window would run
+        every lane query and the tier-4 smoke sweep."""
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            body = fh.read()
+        block = "case \"$DAYS\"" + body.split("case \"$DAYS\"")[1]
+        block = block.split("esac")[0] + "esac"
+        return subprocess.run(["bash", "-c", f'DAYS={value!r}\n{block}'],
+                              capture_output=True, text=True,
+                              timeout=20).returncode
+
+    def test_a_fractional_window_is_still_allowed(self):
+        """ratecheck and the lane table are both asked about 0.5d windows."""
+        self.assertEqual(self._guard("0.5"), 0)
+        self.assertEqual(self._guard("10"), 0)
+
+    def test_the_guard_refuses_what_float_would_refuse(self):
+        for bad in ("--days", "yesterday", "", "1.2.3", "7d"):
+            with self.subTest(arg=bad):
+                self.assertEqual(self._guard(bad), 2)
 
 
 
