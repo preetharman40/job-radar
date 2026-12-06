@@ -105,23 +105,21 @@
     "geotab",
     "gitlab",
     "globalrelay",
-    "greenhouse",
     "hootsuite",
     "instacart",
     "jfrog",
     "kaseya",
     "kevgroup",
-    "later",
     "mercury",
+    "motus",
     "okta",
     "pagerduty",
     "stackadapt",
-    "stay22",
     "stripe",
     "tailscale",
     "tanium",
     "tenstorrent",
-    "trolley"
+    "zafinlabsamericasinc"
   ],
   "lever": [
     "baselane",
@@ -129,35 +127,33 @@
     "eqbank",
     "magnetforensics",
     "matchgroup",
+    "numeris",
     "pointclickcare",
+    "smiledigitalhealth",
     "telesat",
+    "veeva",
     "waabi",
     "waveapps"
   ],
   "ashby": [
     "1password",
-    "airbyte",
+    "baseten",
     "benevity",
     "camunda",
     "cerebras",
     "clickhouse",
-    "coder",
     "cohere",
     "docker",
     "elevenlabs",
-    "facilityos",
-    "homebase",
-    "jobber",
     "lightspeedhq",
     "maintainx",
     "opslevel",
-    "render",
-    "sentry",
+    "redis",
+    "safe",
     "sophos",
     "sovra",
     "supabase",
-    "telus-digital",
-    "wealthsimple"
+    "telus-digital"
   ],
   "recruitee": [],
   "rippling": [
@@ -166,7 +162,7 @@
     "rentsync_careers"
   ],
   "workable": [
-    "irth-solutions",
+    "borrowell",
     "mlabs"
   ],
   "smartrecruiters": [
@@ -175,6 +171,9 @@
     "AristaNetworks",
     "EgisGroup",
     "GDMSI",
+    "Intelerad",
+    "LGIHealthcareSolutionsSanteInc",
+    "MUFGInvestorServices",
     "Medfar",
     "Miratech1",
     "Scalian",
@@ -197,6 +196,10 @@
     {
       "name": "Just Eat Takeaway / SkipTheDishes",
       "base": "https://careers.justeattakeaway.com/global/en"
+    },
+    {
+      "name": "McCain Foods",
+      "base": "https://careers.mccain.com/us/en"
     }
   ],
   "successfactors": [
@@ -280,8 +283,8 @@
   "teamtailor": [],
   "ultipro": [
     {
-      "name": "Haventree Bank",
-      "board": "https://recruiting.ultipro.ca/HAV5100HBANK/JobBoard/cac8df59-088b-4449-aa9d-7a419f8521f1"
+      "name": "Paymentus",
+      "board": "https://recruiting.ultipro.ca/PAY5000PAYCC/JobBoard/577632a2-3244-45f9-8cc3-e1457962ea52"
     }
   ],
   "jobbank": [],
