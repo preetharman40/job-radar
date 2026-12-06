@@ -702,6 +702,106 @@ class TestRatecheck(unittest.TestCase):
         self.assertEqual(boards["workday/BDO Canada"], 1)
         self.assertEqual(worst, (1, utc, "fast"))
 
+    # -- rotation ----------------------------------------------------------
+    # logrotate.conf rotates *.log weekly with copytruncate, so at 03:17 every
+    # Sunday radar.log/fast.log are emptied and the week moves to
+    # radar.log-YYYY-MM-DD. scan() read the live files only, so for the ~2
+    # hours until the next lane wrote a sweep line it found no runs at all and
+    # main() returned 2 - "cannot tell". The watchdog pushed that to the phone
+    # titled JOB RADAR IS BEING RATE-LIMITED on three consecutive Sundays:
+    # 03:23 2026-11-22, 03:19 2026-11-29, 03:30 2026-12-06. None was a
+    # throttle; the radar was polling normally throughout.
+
+    def _rotated(self, d, utc, suffix="-2026-12-06", gz=False):
+        """The Sunday shape: live logs truncated to nothing, week beside."""
+        for name in ("radar.log", "fast.log"):
+            open(os.path.join(d, name), "w").close()
+        path = os.path.join(d, "radar.log" + suffix)
+        opener = gzip.open if gz else open
+        with opener(path, "wt") as fh:
+            fh.write(f"# Job Radar - NEW SINCE LAST RUN - {utc}\n"
+                     "  - workday/BMO: HTTPError HTTP Error 429: "
+                     "Too Many Requests\n")
+
+    def _scan(self, d, days=2):
+        lanes = (("daily", "radar.log"), ("fast", "fast.log"))
+        was, self.rc.HERE = self.rc.HERE, d
+        try:
+            return self.rc.scan(days, lanes)
+        finally:
+            self.rc.HERE = was
+
+    def test_the_sunday_rotation_no_longer_reads_as_never_ran(self):
+        utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        with tempfile.TemporaryDirectory() as d:
+            self._rotated(d, utc)
+            runs, errs, boards, *_ = self._scan(d)
+        self.assertTrue(runs, "a truncated live log must not read as no runs")
+        self.assertEqual(errs[("daily", utc)], 1)
+        self.assertEqual(boards["workday/BMO"], 1)
+
+    def test_a_compressed_generation_is_read_too(self):
+        """delaycompress leaves only the newest generation plaintext; the
+        other eleven are .gz, and a 3-day window can reach into them."""
+        utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        with tempfile.TemporaryDirectory() as d:
+            self._rotated(d, utc, suffix="-2026-11-29.gz", gz=True)
+            runs, errs, *_ = self._scan(d)
+        self.assertTrue(runs)
+        self.assertEqual(errs[("daily", utc)], 1)
+
+    def test_a_run_counted_in_two_generations_is_counted_once(self):
+        """copytruncate can land a line in both the copy and the truncated
+        original. day_of already guards the run count; this pins it."""
+        utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        with tempfile.TemporaryDirectory() as d:
+            self._rotated(d, utc)
+            with open(os.path.join(d, "radar.log"), "w") as fh:
+                fh.write(f"# Job Radar - NEW SINCE LAST RUN - {utc}\n")
+            runs, *_ = self._scan(d)
+        day = sorted({k[0] for k in runs})[0]
+        self.assertEqual(runs[(day, "daily")], 1)
+
+    def test_the_window_still_bounds_what_a_generation_contributes(self):
+        """Reading 12 generations must not turn --days into a no-op."""
+        old = "2026-01-02T03:04Z"
+        utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        with tempfile.TemporaryDirectory() as d:
+            self._rotated(d, utc)
+            with open(os.path.join(d, "radar.log-2026-01-03"), "w") as fh:
+                fh.write(f"# Job Radar - NEW SINCE LAST RUN - {old}\n"
+                         "  - workday/BMO: HTTPError HTTP Error 429: "
+                         "Too Many Requests\n")
+            runs, errs, *_ = self._scan(d)
+        self.assertEqual(sum(runs.values()), 1)
+        self.assertNotIn(("daily", old), errs)
+
+    def test_a_lane_with_no_generation_at_all_is_still_skipped(self):
+        self.assertEqual(self.rc._generations("/nonexistent/refresh.log"), [])
+
+    def test_the_watchdog_only_claims_a_throttle_when_ratecheck_says_so(self):
+        """The second half of the same bug. ratecheck returning 2 meant
+        CANNOT TELL, and the watchdog relabelled it as a throttle because the
+        title was gated on "check 5 added a problem" rather than on the exit
+        code. Fixing scan() removes today's cause; this removes the
+        mislabelling for every future one."""
+        with open(os.path.join(HERE, "watchdog.sh")) as fh:
+            wd = fh.read()
+        self.assertIn("throttled=1", wd)
+        # Only the rc=1 arm of the case may set it.
+        arms = (wd.split("ratecheck.py --days 2 --quiet")[1]
+                .split("case $? in")[1].split("esac")[0])
+        self.assertIn("1) throttled=1", arms)
+        self.assertNotIn("throttled=1", arms.split("1) throttled=1")[1])
+        # And the title must sit behind that flag, not behind "check 5 added
+        # a problem", which is what rc=2 also satisfies.
+        gate = wd.split('if [ "$before" -eq 0 ]')[1].split("\nfi")[0]
+        self.assertLess(gate.index('"$throttled" -eq 1'),
+                        gate.index("JOB RADAR IS BEING RATE-LIMITED"))
+        # rc=2 reaches neither confident title - not the throttle claim, and
+        # not "NOT RUNNING" either, since the radar was running fine.
+        self.assertIn("JOB RADAR CHECK COULD NOT RUN", gate)
+
     def test_scan_skips_a_log_that_does_not_exist_yet(self):
         """refresh.log only appears the first Sunday the rebuild runs, and a
         missing lane log must not be an error - it was missing on 2026-10-28,
@@ -2994,7 +3094,7 @@ class TestRatecheckExitCodes(unittest.TestCase):
         with open(os.path.join(HERE, "watchdog.sh")) as fh:
             wd = fh.read()
         self.assertIn("./ratecheck.py --days 2 --quiet", wd)
-        arm = wd.split("ratecheck.py --days 2 --quiet")[1][:700]
+        arm = wd.split("ratecheck.py --days 2 --quiet")[1].split("esac")[0]
         for code in ("0)", "1)", "*)"):
             self.assertIn(code, arm)
         self.assertIn("note", arm)

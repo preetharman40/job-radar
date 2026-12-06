@@ -116,6 +116,7 @@ esac
 # checker, and they get different messages.
 before=${#problems[@]}
 rl=$(./ratecheck.py --days 2 --quiet 2>&1)
+throttled=0
 case $? in
   # rc=0 is two different days. ratecheck prints nothing under --quiet when
   # the day was simply clean, and prints its one-line recovery note when a
@@ -127,15 +128,35 @@ case $? in
      else
        echo "  no lane is being rate-limited"
      fi ;;
-  1) while IFS= read -r line; do
+  1) throttled=1
+     while IFS= read -r line; do
        line="${line#"${line%%[![:space:]]*}"}"      # ltrim
        [ -n "$line" ] && note "${line#!! }"
      done <<<"$rl" ;;
   *) note "ratecheck.py could not run: $(echo "$rl" | head -1)" ;;
 esac
 # Only rate limiting fired, so do not shout "NOT RUNNING" about a radar that is.
+#
+# `throttled`, not "check 5 added a problem", because those are not the same
+# thing and conflating them is what reached the phone. rc=2 means CANNOT TELL,
+# and for three Sundays it meant one specific thing: logrotate truncated the
+# lane logs at 03:17, ratecheck read the empty files and said "no sweeps
+# logged in the last 2 days", and this line relabelled that as a throttle -
+# 03:23 on 2026-11-22, 03:19 on 2026-11-29, 03:30 on 2026-12-06. ratecheck
+# now reads the rotated generations so the condition is gone, but the
+# mislabelling was a second bug and would have survived the first fix: any
+# future reason the checker cannot answer would still have gone out as a
+# confident claim about rate limiting.
+#
+# "NOT RUNNING" is just as wrong for it - the exit code three lines up is the
+# checker reporting that IT could not look, which says nothing about the
+# radar - so a checker that cannot answer gets its own title and says so.
 if [ "$before" -eq 0 ] && [ ${#problems[@]} -gt 0 ]; then
-  TITLE="JOB RADAR IS BEING RATE-LIMITED"
+  if [ "$throttled" -eq 1 ]; then
+    TITLE="JOB RADAR IS BEING RATE-LIMITED"
+  else
+    TITLE="JOB RADAR CHECK COULD NOT RUN"
+  fi
 fi
 
 [ ${#problems[@]} -eq 0 ] && exit 0

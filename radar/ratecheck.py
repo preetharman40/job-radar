@@ -48,6 +48,8 @@ outage it exists to find.
 """
 import argparse
 import collections
+import glob
+import gzip
 import json
 import os
 import re
@@ -276,6 +278,35 @@ def recovery_state(today, now):
     return quiet, still_hot
 
 
+def _generations(path):
+    """A lane's log plus every rotated generation, oldest first.
+
+    logrotate.conf rotates *.log weekly with copytruncate, so at 03:17 every
+    Sunday the live file is emptied and the week moves to
+    radar.log-YYYY-MM-DD. Reading only the live file made every lane look
+    like it had never run for the ~2 hours between that rotation and the next
+    lane that writes a sweep line, so scan() returned nothing and main()
+    returned 2 - "cannot tell".
+
+    The watchdog then turned "cannot tell" into a phone push titled JOB RADAR
+    IS BEING RATE-LIMITED, at 03:23 on 2026-11-22, 03:19 on 2026-11-29 and
+    03:30 on 2026-12-06. None of the three was a throttle. In the same run
+    that pushed the third one, check 3 of the watchdog printed "last full
+    sweep 7.85h ago" off the database - so the radar had two checks
+    contradicting each other about whether it had run, and believed the one
+    reading a file logrotate had just emptied.
+
+    `runs` is already proof against the copy/truncate race, because day_of
+    only counts a run stamp the first time it is seen. The race can still
+    double-count one line in `errs`. Deduplicating log lines would be the
+    worse bug: two identical 429 lines inside one run are real and dropping
+    one would undercount the incidents this file exists to catch, while a
+    spare line cannot move a run from 4 to 5 or a day from 19 to 20.
+    """
+    return sorted(glob.glob(path + "-*")) + ([path] if os.path.exists(path)
+                                             else [])
+
+
 def scan(days, lanes=None):
     # Cutoff in LOCAL dates, to match how sweeps are now grouped.
     cutoff = (datetime.now().astimezone()
@@ -288,43 +319,57 @@ def scan(days, lanes=None):
     day_of = {}
     worst = (0, None, None)           # count, utc stamp, lane
     for lane, fname in (lanes or LANES):
-        path = os.path.join(HERE, fname)
-        if not os.path.exists(path):
-            continue                  # refresh.log, before the first Sunday
-        cur = None
-        for line in open(path, errors="replace"):
-            stamp, rest = _run_of(line)
-            if stamp:
-                # Two separate things, deliberately not mashed into one key:
-                # the run is identified by its TRUE UTC stamp, exactly as the
-                # log prints it so it can be grepped, and `day_of` maps that to
-                # the local day it belongs to for grouping. A composite
-                # "local-date + UTC-clock" key reads like a timestamp and is
-                # not one - "2026-10-26 00:11Z" appears nowhere in any log.
-                #
-                # The lane is part of the key because the stamps collide: the
-                # fast lane and a sweep both run at :07, and merging them would
-                # add their errors together and report one run that never ran.
-                cur = (lane, "%sT%sZ" % stamp)
-                if cur not in day_of:
-                    day_of[cur] = _local_day(*stamp)
-                    if day_of[cur] >= cutoff:
-                        runs[(day_of[cur], lane)] += 1
-            if cur and day_of.get(cur, "") >= cutoff and HTTP_429.search(rest):
-                errs[cur] += 1
-                if CF_CHALLENGE.search(rest):
-                    chals[cur] += 1
-                b = BOARD_RE.match(rest)
-                if b:
-                    boards[b.group(1).strip()] += 1
-                    # Platform attribution, for the acceptance envelope. A
-                    # line whose board cannot be read is counted nowhere, and
-                    # main() refuses to accept a day with any such line -
-                    # "the refusals I cannot attribute" must never land in
-                    # "the refusals we agreed to ignore".
-                    plats[(cur, b.group(1).strip().split("/", 1)[0])] += 1
-                if errs[cur] > worst[0]:
-                    worst = (errs[cur], cur[1], lane)
+        # A log that does not exist in any generation is skipped rather than
+        # being an error: refresh.log appears the first Sunday the rebuild
+        # runs.
+        for path in _generations(os.path.join(HERE, fname)):
+            cur = None                # a run never spans two generations
+            opener = gzip.open if path.endswith(".gz") else open
+            try:
+                fh = opener(path, "rt", errors="replace")
+            except OSError as e:
+                print(f"  !! cannot read {path} ({e})", file=sys.stderr)
+                continue
+            with fh:
+                for line in fh:
+                    stamp, rest = _run_of(line)
+                    if stamp:
+                        # Two separate things, deliberately not mashed
+                        # into one key: the run is identified by its TRUE
+                        # UTC stamp, exactly as the log prints it so it
+                        # can be grepped, and `day_of` maps that to the
+                        # local day it belongs to for grouping. A
+                        # composite "local-date + UTC-clock" key reads
+                        # like a timestamp and is not one -
+                        # "2026-10-26 00:11Z" appears in no log.
+                        #
+                        # The lane is part of the key because the stamps
+                        # collide: the fast lane and a sweep both run at
+                        # :07, and merging them would add their errors
+                        # together and report one run that never ran.
+                        cur = (lane, "%sT%sZ" % stamp)
+                        if cur not in day_of:
+                            day_of[cur] = _local_day(*stamp)
+                            if day_of[cur] >= cutoff:
+                                runs[(day_of[cur], lane)] += 1
+                    if (cur and day_of.get(cur, "") >= cutoff
+                            and HTTP_429.search(rest)):
+                        errs[cur] += 1
+                        if CF_CHALLENGE.search(rest):
+                            chals[cur] += 1
+                        b = BOARD_RE.match(rest)
+                        if b:
+                            boards[b.group(1).strip()] += 1
+                            # Platform attribution, for the acceptance
+                            # envelope. A line whose board cannot be read
+                            # is counted nowhere, and main() refuses to
+                            # accept a day with any such line - "the
+                            # refusals I cannot attribute" must never
+                            # land in "the refusals we agreed to ignore".
+                            plats[(cur,
+                                   b.group(1).strip().split("/", 1)[0])] += 1
+                        if errs[cur] > worst[0]:
+                            worst = (errs[cur], cur[1], lane)
     return runs, errs, boards, worst, day_of, chals, plats
 
 
