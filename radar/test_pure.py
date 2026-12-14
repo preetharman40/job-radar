@@ -1397,6 +1397,119 @@ class TestBreezy(unittest.TestCase):
         self.assertIn("breezy", adapters.HYDRATORS)
 
 
+class TestPlatformGoneDark(unittest.TestCase):
+    """selftest's coverage check, added 2026-12-14.
+
+    The question that produced it: what happens if all 59 Workday tenants go
+    dark? Nothing did, for up to three days. The accepted-refusal ceilings
+    were sized to tolerate a fully dark platform deliberately - a dark run is
+    exactly 59 lines and ratecheck tests `> 59`, so with 59 tenants the
+    per-run ceiling cannot be reached at all. floorcheck needs a 60% collapse
+    and Workday is worth about 19% of a paced run. board_health needs 3
+    consecutive failures per board and runs weekdays at 06:50. Coverage - how
+    many boards actually ANSWERED - was measured by nothing.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.st = _mod("st_dark", "selftest.py")
+
+    @staticmethod
+    def _rows(bad, total, plat="workday"):
+        return [(plat, 1 if i < bad else 0) for i in range(total)]
+
+    def test_a_total_blackout_is_caught(self):
+        ok, detail = self.st.dark_verdict(self._rows(59, 59))
+        self.assertFalse(ok)
+        self.assertIn("workday 59/59", detail)
+
+    def test_todays_partial_challenge_is_not_a_blackout(self):
+        """Measured 2026-12-14: 32 of 59, which is normal and must stay quiet
+        or the check trains you to ignore it."""
+        ok, _ = self.st.dark_verdict(self._rows(32, 59))
+        self.assertTrue(ok)
+
+    def test_the_worst_run_on_record_is_still_not_a_blackout(self):
+        """Across 49 board_health runs the whole radar's fetch errors peaked
+        at 43. Crediting every one of them to Workday - which overstates it,
+        since other platforms contributed - that is the high water mark the
+        floor has to clear."""
+        ok, _ = self.st.dark_verdict(self._rows(43, 59))
+        self.assertTrue(ok)
+
+    def test_the_trip_point_is_where_the_arithmetic_puts_it(self):
+        """59 x 0.9 = 53.1, so 53 passes and 54 fires. Pinned because the
+        margin above the observed worst is the whole safety argument."""
+        self.assertTrue(self.st.dark_verdict(self._rows(53, 59))[0])
+        self.assertFalse(self.st.dark_verdict(self._rows(54, 59))[0])
+
+    def test_a_small_platform_cannot_trip_it(self):
+        """wpjobs is 1 of 2 failing - 50%, the second-worst in the table - and
+        a fraction of 2 is not a fraction. Same reasoning as floorcheck's
+        MIN_BASELINE."""
+        ok, detail = self.st.dark_verdict(self._rows(2, 2, "wpjobs"))
+        self.assertTrue(ok)
+        self.assertIn("no platform has", detail)
+
+    def test_a_small_platform_does_not_mask_a_dark_big_one(self):
+        rows = self._rows(2, 2, "wpjobs") + self._rows(59, 59)
+        ok, detail = self.st.dark_verdict(rows)
+        self.assertFalse(ok)
+        self.assertIn("workday", detail)
+        self.assertNotIn("wpjobs", detail)
+
+    def test_two_dark_platforms_are_both_named(self):
+        rows = self._rows(59, 59) + self._rows(20, 21, "rippling")
+        ok, detail = self.st.dark_verdict(rows)
+        self.assertFalse(ok)
+        self.assertIn("workday", detail)
+        self.assertIn("rippling", detail)
+
+    def test_an_empty_table_is_not_a_failure(self):
+        """A fresh checkout has no board_health rows, and a monitor that
+        fails on no data is a monitor nobody keeps."""
+        ok, _ = self.st.dark_verdict([])
+        self.assertTrue(ok)
+
+    def test_a_null_error_count_reads_as_healthy(self):
+        rows = [("workday", None)] * 59
+        ok, detail = self.st.dark_verdict(rows)
+        self.assertTrue(ok)
+        self.assertIn("0/59", detail)
+
+    def test_the_healthy_detail_names_the_worst_platform(self):
+        rows = self._rows(4, 208, "greenhouse") + self._rows(32, 59)
+        ok, detail = self.st.dark_verdict(rows)
+        self.assertTrue(ok)
+        self.assertIn("worst workday 32/59", detail)
+        self.assertIn("2 platforms judged", detail)
+
+    def test_the_check_is_wired_into_selftest_tier_three(self):
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn('@check(3, "no platform has gone dark")', st)
+        self.assertIn("return dark_verdict(rows)", st)
+
+    def test_the_check_counts_failures_not_postings(self):
+        """last_count is deliberately sticky - board_health updates only
+        `errors` and `checked` on a failed sample, which is what stopped RBC,
+        BMO, TD Bank and CIBC being pruned during the 2026-11-18 throttle. A
+        coverage metric built on last_count would be blind by construction."""
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            bh = fh.read()
+        err_write = bh.split("if pend_err:")[1].split("if pend_ok:")[0]
+        self.assertNotIn("last_count=excluded.last_count", err_write)
+        with open(os.path.join(HERE, "selftest.py")) as fh:
+            st = fh.read()
+        self.assertIn("SELECT platform, errors FROM board_health", st)
+
+    def test_the_morning_check_reports_coverage_too(self):
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        self.assertIn("did NOT answer their last health check", mc)
+        self.assertIn("selftest.DARK_FRAC", mc)
+
+
 class TestBambooHR(unittest.TestCase):
     """The BambooHR adapter, added 2026-12-14. Fixtures are the live opalrt,
     euna, paybyphone and bgcengineering boards, trimmed."""

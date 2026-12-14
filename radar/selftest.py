@@ -31,6 +31,7 @@ Exit status is the number of failed checks, so `selftest.py && git commit`
 works. Standard library only.
 """
 import argparse
+import collections
 import tempfile
 import copy
 import ast
@@ -728,6 +729,93 @@ def _accepted():
         f", day {spec['ceiling_per_day']})"
         for src, spec in sorted(checkable.items()))[:140] or \
         "entries present but none readable"
+
+
+# Pulled out of _dark so it can be tested against an actual blackout rather
+# than only read. A selftest check reads HERE and the live database, so a test
+# that wanted to see 59 of 59 dark would have to fake one or the other; this
+# takes the rows.
+DARK_MIN_BOARDS = 10
+DARK_FRAC = 0.9
+
+
+def dark_verdict(rows, min_boards=DARK_MIN_BOARDS, frac=DARK_FRAC):
+    """(platform, errors) rows -> (ok, detail). See _dark for the reasoning."""
+    if not rows:
+        return True, "board_health has no rows yet - nothing to judge"
+    tot, bad = collections.Counter(), collections.Counter()
+    for plat, errs in rows:
+        tot[plat] += 1
+        if (errs or 0) > 0:
+            bad[plat] += 1
+    judged = {p: n for p, n in tot.items() if n >= min_boards}
+    if not judged:
+        return True, f"no platform has {min_boards} boards yet"
+    dark = sorted((p, bad[p], n) for p, n in judged.items()
+                  if bad[p] >= n * frac)
+    if dark:
+        return False, "DARK: " + "; ".join(
+            f"{p} {b}/{n} boards failing their last check" for p, b, n in dark)
+    worst = max(sorted(judged), key=lambda p: bad[p] / tot[p])
+    return True, (f"worst {worst} {bad[worst]}/{tot[worst]} "
+                  f"({bad[worst] / tot[worst]:.0%}) of {len(judged)} "
+                  f"platforms judged")
+
+
+@check(3, "no platform has gone dark")
+def _dark():
+    """The gap the ceilings cannot cover: a platform that refuses EVERYTHING.
+
+    Asked on 2026-12-14 - what happens if all 59 Workday tenants go dark? -
+    and the answer was nothing, for up to three days. All three existing
+    alarms measure the wrong side of the coin:
+
+      * the accepted-refusal ceilings bound REFUSALS, and they were sized to
+        tolerate a fully dark platform on purpose. A dark run is exactly one
+        line per task, 59 of them, and ratecheck tests `> ceiling_per_run`
+        against a ceiling of 59 - so with 59 tenants the per-run ceiling is
+        not merely unapproached but unreachable. That is the entry working as
+        designed; it is also why it can never report this.
+      * floorcheck bounds the SHORTLIST, and Workday is worth about 19% of a
+        paced run (median 184 with it, 149 without, over 1,196 runs). It
+        needs a 60% collapse sustained across three runs.
+      * board_health bounds CONSECUTIVE FAILURES PER BOARD, at 3+, and runs
+        `50 6 * * 1-5`. A Friday-evening blackout is first named Monday
+        06:50.
+
+    Nothing bounded COVERAGE - how many of a platform's boards actually
+    answered. So this does.
+
+    It counts failures rather than postings because last_count is
+    deliberately sticky: board_health updates only `errors` and `checked` on
+    a failed sample, and board_health.py's own comment explains why - on
+    2026-11-18 RBC, BMO, TD Bank and CIBC each still held last_count=300
+    through an IP-wide throttle, and that stickiness is what stopped the four
+    best boards on the radar being pruned. A metric built on it would be
+    blind here by construction.
+
+    DARK_FRAC is 0.9 because a near-total blackout is the thing worth saying
+    and a partial one is already normal. Measured 2026-12-14: workday is the
+    worst platform in the table at 32 of 59 failing (54%), wpjobs is 1 of 2
+    and excluded by MIN_BOARDS, and every other platform is at or under 1.9%.
+    Across 49 board_health runs on record the whole radar's fetch errors
+    peaked at 43, so even crediting every one of them to Workday the high
+    water mark is 73% - 17 points below this floor. A blackout is 100%.
+
+    MIN_BOARDS is 10 for floorcheck's reason: a fraction of 2 is not a
+    fraction, and wpjobs at 1 of 2 would fire on a single throttled board.
+
+    Staleness is NOT checked here on purpose. If board_health has not run,
+    the watchdog's sweep-recency check and board_health's own last-sweep line
+    say so, and a second voice saying it adds nothing.
+    """
+    c = sqlite3.connect(f"file:{os.path.join(HERE, 'seen.sqlite3')}?mode=ro",
+                        uri=True)
+    try:
+        rows = list(c.execute("SELECT platform, errors FROM board_health"))
+    except sqlite3.Error as e:
+        return False, f"cannot read board_health ({e})"
+    return dark_verdict(rows)
 
 
 @check(3, "any platform cadence is well-formed and leaves coverage")

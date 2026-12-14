@@ -64,6 +64,37 @@ echo "---- 7. are the boards answering, or refusing us? ----"
 # ratecheck now exits 1 when a lane is over threshold, so this both shows the
 # affected boards - which is what you need to act - and flips the verdict.
 ./ratecheck.py --days 2 || bad=1
+
+# How many boards on each platform ANSWERED, which is the thing the refusal
+# counts above cannot show. The ceilings were sized to tolerate a platform
+# refusing everything - a fully dark Workday run is exactly 59 lines against a
+# ceiling of 59, tested with `>` - so the louder this section gets the less it
+# proves. Informational here and a hard check in selftest; see _dark.
+python3 - <<'EOJ'
+import collections, os, sqlite3, sys
+sys.path.insert(0, ".")
+import selftest
+try:
+    c = sqlite3.connect("file:seen.sqlite3?mode=ro", uri=True)
+    rows = list(c.execute("SELECT platform, errors FROM board_health"))
+except sqlite3.Error as e:
+    print(f"  !! cannot read board_health ({e})")
+    raise SystemExit
+tot, bad = collections.Counter(), collections.Counter()
+for plat, errs in rows:
+    tot[plat] += 1
+    if (errs or 0) > 0:
+        bad[plat] += 1
+hurt = sorted((b / tot[p], p) for p, b in bad.items() if b)
+if not hurt:
+    print("  coverage: every board on every platform answered its last check")
+else:
+    print("  coverage - boards that did NOT answer their last health check:")
+    for frac, p in reversed(hurt):
+        gate = "" if tot[p] < selftest.DARK_MIN_BOARDS else \
+            f", dark at {int(tot[p] * selftest.DARK_FRAC) + 1}"
+        print(f"    {p:16} {bad[p]:3}/{tot[p]:<4} ({frac:4.0%}){gate}")
+EOJ
 echo
 echo "---- 7b. platforms deliberately paused or paced ----"
 # A pause is the one suppression that looks exactly like breakage from the
