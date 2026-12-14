@@ -743,6 +743,9 @@ def _journal(added):
 def journal_rows(days):
     """Journal lines newer than `days`, oldest first, across every generation.
 
+    `days=None` means every generation entire, which is what lets a caller
+    tell "nothing has ever been recorded" from "nothing in your window".
+
     boards_added.log matches the `*.log` stanza in logrotate.conf, so it is
     rotated weekly at 03:17 Sunday with copytruncate - the live file is
     emptied and the week moves to boards_added.log-YYYY-MM-DD. A reader that
@@ -763,7 +766,8 @@ def journal_rows(days):
     land in both generations, and a board reported twice reads as the lane
     having added it twice.
     """
-    cut = datetime.now(timezone.utc) - timedelta(days=float(days))
+    cut = (None if days is None
+           else datetime.now(timezone.utc) - timedelta(days=float(days)))
     srcs = [JOURNAL] if os.path.exists(JOURNAL) else []
     srcs += sorted(glob.glob(JOURNAL + "-*"))
     rows, seen = [], set()
@@ -784,7 +788,7 @@ def journal_rows(days):
                     ts = datetime.fromisoformat(head.replace("Z", "+00:00"))
                 except ValueError:
                     continue
-                if ts >= cut and line not in seen:
+                if (cut is None or ts >= cut) and line not in seen:
                     seen.add(line)
                     rows.append((ts, line))
     rows.sort(key=lambda r: r[0])

@@ -132,12 +132,22 @@ sys.path.insert(0, ".")
 import discover
 days = float(sys.argv[1])
 rows = discover.journal_rows(days)
-if not rows:
-    print("  none recorded yet")
-else:
+if rows:
     print(f"  {len(rows)} added in the last {days:g}d:")
     for r in rows[-10:]:
         print(f"    {r}")
+else:
+    # Two different nothings. The default window is 1 day and the inbox lane
+    # adds a board every few days, so the common case here is "quiet today",
+    # and printing "none recorded yet" for it is the same false reassurance
+    # the rotation bug produced - on 2026-12-14 it said exactly that while
+    # ashby/ashby and lever/xsolla sat in the journal, added 2 and 4 days
+    # earlier.
+    ever = discover.journal_rows(None)
+    if ever:
+        print(f"  none in the last {days:g}d - last was {ever[-1]}")
+    else:
+        print("  none recorded yet")
 EOJ
 if ! git -C .. diff --quiet -- radar/targets.json 2>/dev/null; then
   echo "  !! targets.json has uncommitted board additions - commit when convenient"

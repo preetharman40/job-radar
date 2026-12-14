@@ -3301,6 +3301,31 @@ class TestBoardJournal(unittest.TestCase):
     def test_nothing_at_all_still_reads_as_nothing(self):
         self.assertEqual(self.dc.journal_rows(7), [])
 
+    def test_a_window_of_none_means_every_generation_entire(self):
+        """What lets section 8 tell "nothing has ever been recorded" from
+        "nothing in your window"."""
+        self._write("", [f"{self._stamp(400)} greenhouse/ancient added by x"])
+        self.assertEqual(self.dc.journal_rows(7), [])
+        self.assertEqual(len(self.dc.journal_rows(None)), 1)
+
+    def test_morning_check_separates_quiet_today_from_never(self):
+        """The default window is 1 day and the inbox lane adds a board every
+        few days, so "quiet today" is the common case. Reporting it as "none
+        recorded yet" is the same false reassurance the rotation bug gave:
+        on 2026-12-14 it printed exactly that while ashby/ashby and
+        lever/xsolla sat in the journal, added 2 and 4 days earlier."""
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            mc = fh.read()
+        sec = mc.split("8. boards the mail lane added itself")[1]
+        sec = sec.split("---- 9.")[0]
+        self.assertIn("journal_rows(None)", sec)
+        self.assertIn("none in the last", sec)
+        self.assertIn("none recorded yet", sec)
+        # "never" must be reachable only when the unwindowed read is empty.
+        tail = sec.split("journal_rows(None)")[1]
+        self.assertLess(tail.index("none in the last"),
+                        tail.index("none recorded yet"))
+
     def test_morning_check_uses_the_shared_walk(self):
         """Section 8 must not grow a second copy of the generation walk - a
         duplicate of it is what went stale at the first rotation."""
