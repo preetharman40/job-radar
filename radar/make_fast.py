@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_SRC = ("greenhouse", "lever", "ashby", "recruitee", "rippling",
-              "workable", "smartrecruiters", "breezy")
+              "workable", "smartrecruiters", "breezy", "bamboohr")
 DICT_SRC = ("workday", "phenom", "successfactors", "oracle", "jobvite", "html",
              "taleo", "wpjobs", "amazon", "avature", "teamtailor", "ultipro", "jobbank",
              "insightglobal")

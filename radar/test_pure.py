@@ -942,7 +942,7 @@ class TestAdaptersContract(unittest.TestCase):
                    for f in glob.glob(os.path.join(HERE, "adapters", "*.py"))
                    if not os.path.basename(f).startswith("_")}
         self.assertEqual(set(adapters.ADAPTERS), on_disk)
-        self.assertEqual(len(adapters.ADAPTERS), 22)
+        self.assertEqual(len(adapters.ADAPTERS), 23)
 
     def test_hydrators_are_a_subset_and_callable(self):
         self.assertLessEqual(set(adapters.HYDRATORS), set(adapters.ADAPTERS))
@@ -1395,6 +1395,190 @@ class TestBreezy(unittest.TestCase):
         Breezy posting would be scored on its title alone."""
         self.assertIn("breezy", adapters.ADAPTERS)
         self.assertIn("breezy", adapters.HYDRATORS)
+
+
+class TestBambooHR(unittest.TestCase):
+    """The BambooHR adapter, added 2026-12-14. Fixtures are the live opalrt,
+    euna, paybyphone and bgcengineering boards, trimmed."""
+
+    bh = staticmethod(lambda: adapters.platform("bamboohr"))
+
+    # -- _loc: two alternative location fields, not a field and a dead twin --
+
+    def test_the_primary_location_is_city_and_state(self):
+        self.assertEqual(self.bh()._loc(
+            {"location": {"city": "Montreal", "state": "Quebec"}}),
+            "Montreal, Quebec")
+
+    def test_a_province_name_is_enough_to_classify_canadian(self):
+        """The list call carries no country at all, so the province name is
+        the only thing standing between a Montreal req and OTHER."""
+        for city, state in (("Montreal", "Quebec"), ("Oakville", "Ontario"),
+                            ("Vancouver", "British Columbia")):
+            with self.subTest(city=city):
+                got = self.bh()._loc({"location": {"city": city,
+                                                   "state": state}})
+                self.assertEqual(jr.classify_location(got), ("CA", True))
+
+    def test_an_empty_location_falls_back_to_atslocation(self):
+        """13 of 119 postings across the four boards are this shape. Reading
+        only `location` hands every one of them an empty string, and an empty
+        string classifies OTHER and is dropped in pass 1 - before hydrate, and
+        without being reported as suppressed anywhere."""
+        got = self.bh()._loc({
+            "location": {"city": None, "state": None},
+            "atsLocation": {"country": "United Kingdom", "state": None,
+                            "province": None, "city": "Edinburgh"}})
+        self.assertEqual(got, "Edinburgh, United Kingdom")
+        self.assertEqual(jr.classify_location(got), ("OTHER", False))
+
+    def test_the_fallback_reads_province_as_well_as_state(self):
+        """atsLocation carries BOTH keys and fills whichever suits the
+        country, so `state`-only would lose the province on exactly the rows
+        that matter - a Canadian posting filed as free text."""
+        got = self.bh()._loc({
+            "location": {},
+            "atsLocation": {"country": "Canada", "state": None,
+                            "province": "Alberta", "city": "Calgary"}})
+        self.assertEqual(got, "Calgary, Alberta, Canada")
+        self.assertEqual(jr.classify_location(got), ("CA", True))
+
+    def test_the_fallback_keeps_a_country_only_row_out_of_canada(self):
+        """Euna files two Solutions Consultant reqs with nothing but
+        country: United States."""
+        got = self.bh()._loc({"location": {}, "atsLocation":
+                              {"country": "United States", "city": None,
+                               "state": None, "province": None}})
+        self.assertEqual(jr.classify_location(got), ("US-ONLY", False))
+
+    def test_both_location_fields_empty_is_an_empty_string(self):
+        for shape in ({}, {"location": None, "atsLocation": None},
+                      {"location": {}, "atsLocation": {}},
+                      {"location": {"city": None, "state": None},
+                       "atsLocation": {"country": None, "city": None,
+                                       "state": None, "province": None}}):
+            with self.subTest(shape=shape):
+                self.assertEqual(self.bh()._loc(shape), "")
+
+    def test_the_primary_wins_when_both_are_populated(self):
+        self.assertEqual(self.bh()._loc(
+            {"location": {"city": "Montreal", "state": "Quebec"},
+             "atsLocation": {"country": "Japan", "city": "Tokyo"}}),
+            "Montreal, Quebec")
+
+    # -- the list has no date, which is what makes hydrate load-bearing -----
+
+    LIST = {"result": [
+        {"id": "631", "jobOpeningName": " DevOps ",
+         "departmentLabel": "5100 - OPERATIONS - MONTREAL",
+         "employmentStatusLabel": "Permanent",
+         "location": {"city": "Montreal", "state": "Quebec"},
+         "atsLocation": {"country": None, "state": None, "province": None,
+                         "city": None},
+         "isRemote": None, "locationType": "0", "datePosted": None}]}
+
+    _UNSET = object()
+
+    def _fetch(self, payload=_UNSET):
+        bh = self.bh()
+        if payload is self._UNSET:
+            payload = self.LIST
+        was, bh.req = bh.req, lambda *a, **k: payload
+        try:
+            return bh.fetch_bamboohr("opalrt")
+        finally:
+            bh.req = was
+
+    def test_pass_one_reports_age_unknown_rather_than_guessing(self):
+        """Every datePosted in /careers/list is null. Reporting age None is
+        what lets main() re-apply --max-age after hydrate; inventing a date
+        here would let a seventeen-month-old req through as fresh."""
+        j = self._fetch()[0]
+        self.assertIsNone(j["age"])
+        self.assertEqual(j["posted"], "")
+
+    def test_the_title_is_stripped_and_the_url_is_the_share_url(self):
+        j = self._fetch()[0]
+        self.assertEqual(j["title"], "DevOps")
+        self.assertEqual(j["url"], "https://opalrt.bamboohr.com/careers/631")
+
+    def test_the_hydrate_key_carries_the_tenant_and_the_id(self):
+        self.assertEqual(self._fetch()[0]["hyd"], ("bamboohr", "opalrt", "631"))
+
+    def test_the_department_label_reaches_the_blob(self):
+        """It is the only extra signal the list gives, and it names the site."""
+        self.assertIn("OPERATIONS - MONTREAL", self._fetch()[0]["blob"])
+
+    def test_an_empty_board_is_not_a_crash(self):
+        for payload in ({"result": []}, {"result": None}, {}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self._fetch(payload), [])
+
+    def test_a_remote_flag_prefixes_the_location_once(self):
+        bh = self.bh()
+        row = dict(self.LIST["result"][0], isRemote=True)
+        was, bh.req = bh.req, lambda *a, **k: {"result": [row]}
+        try:
+            self.assertEqual(bh.fetch_bamboohr("x")[0]["location"],
+                             "Remote - Montreal, Quebec")
+            row2 = dict(row, location={"city": "Remote", "state": None})
+            bh.req = lambda *a, **k: {"result": [row2]}
+            self.assertEqual(bh.fetch_bamboohr("x")[0]["location"], "Remote")
+        finally:
+            bh.req = was
+
+    # -- hydrate supplies the date, and must not disturb the location -------
+
+    DETAIL = {"result": {"jobOpening": {
+        "datePosted": "2026-11-20",
+        "description": "<p>We run <b>Terraform</b> and Kubernetes</p>",
+        "location": {"city": "Montreal", "state": "Quebec",
+                     "addressCountry": "Canada"}}}}
+
+    def _hydrated(self, payload=_UNSET):
+        bh = self.bh()
+        if payload is self._UNSET:
+            payload = self.DETAIL
+        j = fc.job("bamboohr", "opalrt", "DevOps", "Montreal, Quebec",
+                   "u", "", None, "DevOps")
+        was, bh.req = bh.req, lambda *a, **k: payload
+        try:
+            bh.hydrate(j, ("bamboohr", "opalrt", "631"))
+        finally:
+            bh.req = was
+        return j
+
+    def test_hydrate_supplies_the_date_pass_one_could_not(self):
+        j = self._hydrated()
+        self.assertEqual(j["posted"], "2026-11-20")
+        self.assertIsNotNone(j["age"])
+
+    def test_hydrate_adds_the_description_to_the_blob(self):
+        self.assertIn("Terraform", self._hydrated()["blob"])
+
+    def test_hydrate_leaves_the_location_alone(self):
+        """detail adds addressCountry, but pass 1 already classifies every
+        shape on these boards correctly, so re-deriving the geo fields would
+        be a moving part that changes nothing."""
+        self.assertEqual(self._hydrated()["location"], "Montreal, Quebec")
+
+    def test_a_detail_without_a_date_leaves_age_unknown(self):
+        """Unknown must stay unknown rather than becoming 0 days old."""
+        j = self._hydrated({"result": {"jobOpening": {"description": "x"}}})
+        self.assertEqual(j["posted"], "")
+        self.assertIsNone(j["age"])
+
+    def test_a_malformed_detail_is_not_a_crash(self):
+        for payload in ({}, {"result": None}, {"result": {"jobOpening": None}}):
+            with self.subTest(payload=payload):
+                j = self._hydrated(payload)
+                self.assertIsNone(j["age"])
+
+    def test_bamboohr_is_wired_with_a_hydrator(self):
+        """Without one, every posting is scored on its title and reports no
+        age at all - and --max-age could never suppress anything here."""
+        self.assertIn("bamboohr", adapters.ADAPTERS)
+        self.assertIn("bamboohr", adapters.HYDRATORS)
 
 
 class TestRuleData(unittest.TestCase):

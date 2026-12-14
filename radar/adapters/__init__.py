@@ -13,7 +13,7 @@ and location filters have cut thousands of postings down to a few hundred.
 swept once per search term.
 
 Adapters may import `fetchcore`; they may NOT import `job_radar`. That is the
-whole point of the split - 21 modules share a transport without any of them
+whole point of the split - 23 modules share a transport without any of them
 being able to reach into the classifier, the scorer or the database. A hydrate
 that needs a posting re-classified changes `job["location"]` and lets
 job_radar.hydrate() re-derive the geo fields.
@@ -26,7 +26,8 @@ way, and selftest asserts it.
 
 import os
 
-from . import amazon, ashby, avature, breezy, greenhouse, html, insightglobal
+from . import amazon, ashby, avature, bamboohr, breezy, greenhouse, html
+from . import insightglobal
 from . import jobbank, jobvite, lever, oracle, phenom, recruitee, rippling
 from . import smartrecruiters, successfactors, taleo, teamtailor, ultipro
 from . import workable, workday, wpjobs
@@ -39,7 +40,7 @@ _MODULES = {
     "smartrecruiters": smartrecruiters, "taleo": taleo, "wpjobs": wpjobs,
     "amazon": amazon, "avature": avature, "teamtailor": teamtailor,
     "ultipro": ultipro, "jobbank": jobbank, "insightglobal": insightglobal,
-    "breezy": breezy,
+    "breezy": breezy, "bamboohr": bamboohr,
 }
 
 ADAPTERS = {k: getattr(m, "fetch_" + k) for k, m in _MODULES.items()}
