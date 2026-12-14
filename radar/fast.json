@@ -88,10 +88,9 @@
     "zscaler"
   ],
   "greenhouse": [
-    "appnovation",
-    "aylo",
     "beyondtrust",
     "braze",
+    "canonical",
     "capco",
     "catonetworks",
     "censys",
@@ -137,8 +136,8 @@
   ],
   "ashby": [
     "1password",
+    "ashby",
     "baseten",
-    "benevity",
     "camunda",
     "cerebras",
     "clickhouse",
@@ -171,6 +170,7 @@
     "AristaNetworks",
     "EgisGroup",
     "GDMSI",
+    "GenerixGroup",
     "Intelerad",
     "LGIHealthcareSolutionsSanteInc",
     "MUFGInvestorServices",
