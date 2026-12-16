@@ -2922,50 +2922,127 @@ class TestOverdueLimit(unittest.TestCase):
     the same as no cadence check.
     """
 
-    def test_the_verify_lane_is_not_overdue_overnight(self):
-        """The regression. verify runs :25 08-18, so 18:25 to 08:25 next day
-        is 14h of honest silence; the old flat 13h floor flagged it every
-        morning between 07:25 and 08:25."""
-        limit = logq.overdue_limit(1.0, (8, 18))
-        self.assertGreater(limit, 14.0)
-        self.assertFalse(13.3 > limit)      # the age actually reported
-        self.assertFalse(14.0 > limit)      # the true overnight maximum
+    @staticmethod
+    def _at(day, hm):
+        h, m = map(int, hm.split(":"))
+        return datetime(2026, 12, day, h, m).astimezone()
 
-    def test_a_dead_hourly_lane_is_still_caught(self):
-        """The floor may not be raised so far that a real stall hides behind
-        it. A lane that misses an entire scheduled day must be flagged."""
-        self.assertGreater(24.0, logq.overdue_limit(1.0, (8, 18)))
+    def _gaps(self, runs, now, days=1.0):
+        """Every lane healthy up to `now` except the ones given in `runs`."""
+        rows = [{"label": lane, "_dt": dt}
+                for lane, dts in runs.items() for dt in dts]
+        for lane in logq.CADENCE:
+            if lane not in runs:
+                rows.append({"label": lane, "_dt": now})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            found = logq.gaps(rows, days, now=now)
+        return found, buf.getvalue()
 
-    def test_the_window_sets_the_floor_not_the_cadence(self):
-        """Two lanes with the same cadence and different windows must get
-        different floors, which is the whole point of the change."""
-        self.assertGreater(logq.overdue_limit(1.0, (8, 18)),
-                           logq.overdue_limit(1.0, (7, 19)))
+    def test_every_lane_tolerates_its_own_overnight_gap(self):
+        """The last run of one day to the first of the next, per lane, is one
+        cadence of scheduled time. This is the old every-morning false alarm."""
+        for lane, last, first in (("fast", "19:55", "07:00"),
+                                  ("daily", "19:37", "07:07"),
+                                  ("verify", "18:25", "08:25")):
+            _, hours, window = logq.CADENCE[lane]
+            quiet = logq.scheduled_silence(self._at(15, last),
+                                           self._at(16, first), window)
+            self.assertAlmostEqual(quiet, hours, msg=lane)
+            self.assertLess(quiet, logq.overdue_limit(hours, window), lane)
+
+    def test_the_night_itself_is_never_silence(self):
+        self.assertEqual(logq.scheduled_silence(
+            self._at(15, "20:00"), self._at(16, "07:00"), (7, 19)), 0)
+
+    def test_a_multi_day_outage_counts_each_day_once(self):
+        self.assertAlmostEqual(logq.scheduled_silence(
+            self._at(14, "12:00"), self._at(16, "12:00"), (7, 19)), 26.0)
+
+    def test_an_all_day_lane_counts_every_hour(self):
+        self.assertAlmostEqual(logq.scheduled_silence(
+            self._at(14, "18:40"), self._at(16, "18:40"), None), 48.0)
 
     def test_an_all_day_lane_keeps_the_plain_cadence_rule(self):
         for hours in (24.0, 168.0):
             self.assertEqual(logq.overdue_limit(hours, None), hours * 2.5)
 
-    def test_a_fast_lane_is_not_judged_the_minute_its_window_shuts(self):
-        """A 5-minute cadence must not mean "overdue 5 minutes after 19:55"."""
-        self.assertGreaterEqual(logq.overdue_limit(5 / 60, (7, 19)), 13.0)
+    def test_the_midday_outage_is_overdue_while_it_is_open(self):
+        """2026-12-16, replayed: last run 11:55, checked at 15:40."""
+        found, out = self._gaps({"fast": [self._at(16, "11:55")]},
+                                self._at(16, "15:40"))
+        self.assertTrue(found)
+        self.assertRegex(out, r"fast +last ran 3\.8h ago")
 
-    def test_the_07_19_lanes_keep_the_floor_they_had(self):
-        """fast and daily were never wrong, so the fix must not move them -
-        otherwise it trades one lane's false alarm for another's blind spot."""
-        for hours in (5 / 60, 0.5):
-            self.assertAlmostEqual(logq.overdue_limit(hours, (7, 19)), 13.0)
+    def test_a_good_run_does_not_erase_the_outage(self):
+        found, out = self._gaps({"fast": [self._at(16, "11:55"),
+                                          self._at(16, "15:40")]},
+                                self._at(16, "15:41"))
+        self.assertTrue(found)
+        self.assertIn("none - every lane", out)     # nothing is overdue NOW
+        self.assertRegex(out, r"fast +2026-12-16 11:55 -> 2026-12-16 15:40"
+                              r" +3\.8h")
 
-    def test_every_lane_tolerates_its_own_overnight_gap(self):
-        """Swept across the table rather than spot-checked: any windowed lane
-        whose floor sits below its own overnight gap false-alarms daily."""
-        for lane, (desc, hours, window) in logq.CADENCE.items():
-            if window is None:
-                continue
-            start, end = window
-            self.assertGreater(logq.overdue_limit(hours, window),
-                               24 - (end - start),
-                               f"{lane} will be called overdue every morning")
+    def test_an_outage_that_began_before_the_window_is_still_whole(self):
+        found, out = self._gaps({"fast": [self._at(14, "12:00"),
+                                          self._at(16, "12:00")]},
+                                self._at(16, "12:01"))
+        self.assertTrue(found)
+        self.assertIn("26.0h", out)
+
+    def test_a_gap_that_closed_before_the_window_is_not_repeated(self):
+        found, out = self._gaps({"fast": [self._at(14, "09:00"),
+                                          self._at(14, "15:00"),
+                                          self._at(16, "15:00")]},
+                                self._at(16, "15:01"), days=0.5)
+        self.assertNotIn("2026-12-14 09:00", out)
+
+    def test_a_normal_night_and_one_missed_tick_are_quiet(self):
+        found, out = self._gaps({"fast": [self._at(15, "19:55"),
+                                          self._at(16, "07:00"),
+                                          self._at(16, "07:10")]},
+                                self._at(16, "07:12"))
+        self.assertFalse(found, out)
+
+    def test_before_dawn_no_windowed_lane_is_overdue(self):
+        found, out = self._gaps({"fast": [self._at(15, "19:55")],
+                                 "daily": [self._at(15, "19:37")],
+                                 "verify": [self._at(15, "18:25")]},
+                                self._at(16, "06:30"), days=0.2)
+        self.assertFalse(found, out)
+
+    def test_the_weekday_lane_is_not_overdue_on_sunday_night(self):
+        """health last runs Friday 06:50. 2026-12-20 is a Sunday."""
+        runs = {"health": [self._at(18, "06:50")]}
+        found, out = self._gaps(runs, self._at(20, "22:00"), days=3)
+        self.assertFalse(found, out)
+        found, out = self._gaps(runs, self._at(22, "22:00"), days=3)
+        self.assertTrue(found, out)
+
+    def test_a_lane_with_no_runs_at_all_is_reported(self):
+        found, out = self._gaps({"daily": []}, self._at(16, "12:00"))
+        self.assertTrue(found)
+        self.assertRegex(out, r"daily +NO RUNS")
+
+    def test_gaps_sets_the_exit_code_the_verdict_is_built_from(self):
+        keep_events, keep_argv = logq.EVENTS, sys.argv
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "events.jsonl")
+            now = datetime.now(timezone.utc)
+            def run(lanes):
+                with open(path, "w") as fh:
+                    for lane in lanes:
+                        fh.write(json.dumps({"ts": now.isoformat(),
+                                             "label": lane}) + "\n")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return logq.main()
+            try:
+                logq.EVENTS, sys.argv = path, ["logq.py", "--gaps"]
+                self.assertEqual(run(logq.CADENCE), 0)
+                self.assertEqual(run([x for x in logq.CADENCE
+                                      if x != "daily"]), 1)
+            finally:
+                logq.EVENTS, sys.argv = keep_events, keep_argv
 
     def test_the_description_and_the_window_agree(self):
         """The window is a second copy of what the desc string already says,

@@ -8,7 +8,9 @@
 # them alone can look fine while another is broken:
 #
 #   1. did every lane RUN            logq --gaps      (a lane that never fired
-#                                                      leaves no error to find)
+#                                                      leaves no error to find;
+#                                                      a gap that has since
+#                                                      closed counts too)
 #   2. did any lane FAIL             logq --failures  (with the captured tail)
 #   3. is anything undelivered       notify_send --status  (an ntfy outage
 #                                                      queues rather than loses)
