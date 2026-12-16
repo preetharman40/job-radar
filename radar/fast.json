@@ -108,7 +108,6 @@
     "instacart",
     "jfrog",
     "kaseya",
-    "kevgroup",
     "mercury",
     "motus",
     "okta",
@@ -152,7 +151,8 @@
     "sophos",
     "sovra",
     "supabase",
-    "telus-digital"
+    "telus-digital",
+    "kev-group"
   ],
   "recruitee": [],
   "rippling": [
@@ -261,11 +261,6 @@
       "name": "David Aplin Group",
       "base": "https://www.aplin.com",
       "type": "job-listings"
-    },
-    {
-      "name": "Raise Recruiting",
-      "base": "https://raise.jobs",
-      "type": "matador-job-listings"
     }
   ],
   "amazon": [
