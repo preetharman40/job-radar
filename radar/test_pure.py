@@ -46,6 +46,7 @@ import fetchcore as fc                                             # noqa: E402
 import floorcheck as fcheck                                        # noqa: E402
 import job_radar as jr                                             # noqa: E402
 import logq                                                        # noqa: E402
+import notify_send as ns                                           # noqa: E402
 
 # title_match consults VENDORS, which main() normally fills from targets.json.
 # Without this the vendor family never matches and a third of the title rules
@@ -3054,6 +3055,71 @@ class TestOverdueLimit(unittest.TestCase):
             else:
                 self.assertIsNotNone(m, f"{lane} has a window, desc does not")
                 self.assertEqual((int(m.group(1)), int(m.group(2))), window, lane)
+
+
+class TestHeartbeat(unittest.TestCase):
+    """The only alert that can report this machine being off."""
+
+    def _beat(self, reason=None, now=1_800_000_000):
+        sent = []
+        keep = ns.deliver, ns.HEARTBEAT_FILE, ns.PENDING
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                ns.HEARTBEAT_FILE = os.path.join(d, "hb")
+                ns.PENDING = os.path.join(d, "pending")
+                ns.deliver = lambda p, tp, **k: sent.append((p, tp)) or reason
+                got = ns.heartbeat("some-topic", now=now)
+                return (got, sent, os.path.exists(ns.HEARTBEAT_FILE),
+                        os.path.exists(ns.PENDING))
+            finally:
+                ns.deliver, ns.HEARTBEAT_FILE, ns.PENDING = keep
+
+    def test_every_beat_replaces_the_last_instead_of_adding_one(self):
+        """The sequence id is what makes it a switch. Without a fixed one,
+        every beat would schedule its own alert and all would be delivered."""
+        ids = {self._beat(now=n)[1][0][0]["sequence_id"]
+               for n in (1_800_000_000, 1_800_000_900)}
+        self.assertEqual(len(ids), 1)
+
+    def test_the_alert_is_scheduled_and_never_immediate(self):
+        _, sent, _, _ = self._beat()
+        self.assertEqual(sent[0][0]["delay"], f"{ns.HEARTBEAT_MIN}m")
+
+    def test_a_failed_beat_is_neither_recorded_nor_queued(self):
+        """Recorded, the selftest would call a dead switch armed. Queued, a
+        late delivery would vouch for a machine that may be off."""
+        got, _, recorded, queued = self._beat(reason="URLError: down")
+        self.assertEqual(got, "URLError: down")
+        self.assertFalse(recorded)
+        self.assertFalse(queued)
+
+    def test_an_accepted_beat_is_recorded(self):
+        got, _, recorded, _ = self._beat()
+        self.assertIsNone(got)
+        self.assertTrue(recorded)
+
+    def test_a_missing_or_torn_record_is_not_an_age(self):
+        keep = ns.HEARTBEAT_FILE
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                ns.HEARTBEAT_FILE = os.path.join(d, "hb")
+                self.assertIsNone(ns.heartbeat_age())
+                with open(ns.HEARTBEAT_FILE, "w"):
+                    pass
+                self.assertIsNone(ns.heartbeat_age())
+            finally:
+                ns.HEARTBEAT_FILE = keep
+
+    def test_the_alert_outlasts_two_missed_beats(self):
+        """The watchdog timer is every 15 minutes."""
+        self.assertGreaterEqual(ns.HEARTBEAT_MIN, 45)
+
+    def test_the_watchdog_beats_before_any_check_can_exit(self):
+        with open(os.path.join(HERE, "watchdog.sh")) as fh:
+            sh = fh.read()
+        self.assertIn("./notify_send.py --heartbeat || true", sh)
+        self.assertLess(sh.index("--heartbeat || true"),
+                        sh.index("# --- 1. cron itself"))
 
 
 class TestFloorCheckExitCodes(unittest.TestCase):

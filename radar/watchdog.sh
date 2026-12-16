@@ -34,6 +34,13 @@ TITLE="JOB RADAR IS NOT RUNNING"
 
 note() { problems+=("$1"); echo "  !! $1"; }
 
+# --- 0. tell ntfy this machine is alive ------------------------------------
+# First, so nothing below can stop it. Checks 1-5 cover a radar that is broken
+# on a running VM; only this covers a VM that is off. See HEARTBEAT_MIN in
+# notify_send.py. A failed beat is logged and not a problem(): if ntfy cannot
+# be reached, pushing an alert about it through ntfy cannot work either.
+./notify_send.py --heartbeat || true
+
 # --- 1. cron itself --------------------------------------------------------
 if ! systemctl is-active --quiet cron.service 2>/dev/null; then
   note "cron.service is NOT active"

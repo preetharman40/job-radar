@@ -478,7 +478,7 @@ def _generated():
     the fast lane's board list has to travel with the code.
     """
     want = ["radar/boards_added.log", "radar/digest.md", "radar/events.jsonl",
-            "radar/radar.log", "radar/fast.log"]
+            "radar/radar.log", "radar/fast.log", "radar/.heartbeat"]
     bad = []
     for f in want:
         rc, _ = sh("git", "check-ignore", "-q", f, cwd=ROOT)
@@ -546,6 +546,18 @@ def _alerting():
 
 
 # ------------------------------------------------------------------- 3 DATA --
+
+@check(2, "off-VM heartbeat is armed")
+def _heartbeat():
+    """Past HEARTBEAT_MIN the alert has already fired, or was never set."""
+    sys.path.insert(0, HERE)
+    import notify_send as ns
+    age = ns.heartbeat_age()
+    if age is None:
+        return False, "ntfy has never accepted a beat"
+    return age < ns.HEARTBEAT_MIN, (f"last beat {age:.0f} min ago, alert "
+                                    f"after {ns.HEARTBEAT_MIN}")
+
 
 @check(3, "database passes integrity_check")
 def _db():

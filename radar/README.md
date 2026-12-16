@@ -27,6 +27,7 @@ python3 serve.py                # web view on :8737
 | `purge_expired.py` | Delete dead postings — keeps anything already applied to |
 | `prune_live.py` | Bound the `live` table — 60-day retention, weekly via cron |
 | `watchdog.sh` | **Is the radar running at all?** systemd USER timer, every 15 min — outside cron, because cron is what it watches. Alerts to your phone |
+| `notify_send.py --heartbeat` | **Is the VM running at all?** The watchdog calls it every run. It schedules a "VM is down" alert on ntfy 45 minutes ahead and each beat pushes it back, so it arrives only when the beats stop |
 | `cronwrap.sh` | Wraps a cron lane and pushes its failure to ntfy. A silent failure is a data gap |
 | `refresh_fast.sh` | Weekly `fast.json` rebuild from a full `--no-claim` sweep (Sun 05:10) |
 | `SUDO_SETUP.md` | The two root commands that let cron be restarted automatically |

@@ -128,6 +128,8 @@ radar/events.jsonl-*
 radar/.logrotate.state
 radar/*.log-*
 radar/.watchdog_state
+# Time of the last heartbeat ntfy accepted. Rewritten every 15 minutes.
+radar/.heartbeat
 
 # flock lockfiles, one per lane, created by cronwrap.sh. Empty, machine-local.
 radar/.lane-*.lock
