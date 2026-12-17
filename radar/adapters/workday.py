@@ -492,6 +492,9 @@ def hydrate(j, kind):
     and - behind a "N Locations" placeholder - the actual city list."""
     d = req(kind[1])
     ji = d.get("jobPostingInfo") or {}
+    if not ji:
+        # A 200 with no posting in it is a miss, not an empty description.
+        raise ValueError("no jobPostingInfo in the detail response")
     j["blob"] += " " + strip_html(ji.get("jobDescription", ""))[:8000]
     if WD_NLOC.match(j.get("location") or ""):
         locs = [ji.get("location") or ""]

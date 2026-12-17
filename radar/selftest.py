@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import sqlite3
 import sys
+from datetime import datetime, timezone
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -574,13 +575,24 @@ def _db():
 def _tables():
     want = {"seen", "live", "sweeps", "dismissed", "tracked_live",
             "board_health", "mail_seen", "mail_role", "employer_board",
-            "nearmiss", "nearmiss_loc"}
+            "nearmiss", "nearmiss_loc", "pending_jd"}
     c = sqlite3.connect(f"file:{os.path.join(HERE, 'seen.sqlite3')}?mode=ro",
                         uri=True)
     have = {r[0] for r in c.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     missing = want - have
     return not missing, f"{len(want)} tables" if not missing else f"MISSING {missing}"
+
+
+@check(3, "no posting is stuck waiting for its description")
+def _pending():
+    import pending
+    rows = pending.load(os.path.join(HERE, "seen.sqlite3"))
+    late = pending.stuck(rows, datetime.now(timezone.utc)
+                         .isoformat(timespec="seconds"))
+    return not late, (f"{len(rows)} waiting, none over {pending.STUCK_HOURS}h"
+                      if not late else
+                      f"{len(late)} held over {pending.STUCK_HOURS}h")
 
 
 @check(3, "board lists are sane and fast is a subset of targets")

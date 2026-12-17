@@ -53,6 +53,7 @@ if HERE not in sys.path:
 import adapters                                                   # noqa: E402
 from adapters import ADAPTERS, WD_READS, WD_TRUNCATED             # noqa: E402
 from fetchcore import CF_MITIGATED, days_ago                       # noqa: E402
+import pending                                                    # noqa: E402
 
 # What the rest of the radar may read off this module. Everything here is
 # this file's own: paths, the classifier, the scorer, the tracker, the locks
@@ -870,8 +871,12 @@ def hydrate(j):
     before = j.get("location") or ""
     try:
         fn(j, kind)
-    except Exception:
-        pass
+    except Exception as e:
+        # Recorded, not swallowed. This was a bare `pass`, and the posting
+        # went on to be scored on its title as if that were all there was to
+        # know about it. See pending.py.
+        j["no_jd"] = f"{type(e).__name__}: {e}"[:200]
+        j["closed"] = pending.is_closed(e)
     # An adapter may correct the location while hydrating: Workday's
     # "3 Locations" placeholder resolves to real cities only on the posting
     # detail. Pass 1 derived bucket, provinces and arrangement from the
@@ -1382,6 +1387,9 @@ def find_tracker_dupe(cand, rows):
     return None
 
 
+NO_JD_NOTE = " (description unavailable, score is title only)"
+
+
 def append_to_tracker(jobs, path, min_score):
     """Append new high-scorers. Never rewrites existing rows or your notes."""
     if not os.path.exists(path):
@@ -1404,7 +1412,8 @@ def append_to_tracker(jobs, path, min_score):
     nxt = max(nums) + 1 if nums else 1
 
     todo = [j for j in jobs
-            if j["score"] >= min_score and j["url"].rstrip(".,)") not in seen_urls]
+            if (j["score"] >= min_score or j.get("force"))
+            and j["url"].rstrip(".,)") not in seen_urls]
     if not todo:
         return 0, nxt, []
 
@@ -1454,7 +1463,7 @@ def append_to_tracker(jobs, path, min_score):
 - **Level:** {j['level']} · **Score:** {j['score']} · **ATS:** {j['source']}
 - **Posted:** {pdate} ({age}) · **Last updated by recruiter:** {udate}
 - **Found:** {today}
-- **Resume keywords matched:** {', '.join(j['kw']) or '-'}
+- **Resume keywords matched:** {', '.join(j['kw']) or '-'}{NO_JD_NOTE if j.get('no_jd') else ''}
 
 **Why this fits:** {FAMILY_WHY.get(j['family'], '')}
 
@@ -1539,7 +1548,8 @@ def notify(jobs, topic, limit=6):
         age = "" if j["age"] is None else (
             " · posted today" if j["age"] == 0 else f" · {j['age']}d old")
         body = (f"{j['company']} · {j['location'][:60]}{age}\n"
-                f"matched: {', '.join(j['kw'][:6]) or '—'}")
+                f"matched: {', '.join(j['kw'][:6]) or '—'}"
+                + (NO_JD_NOTE if j.get("no_jd") else ""))
         # Publish as JSON, not via HTTP headers. urllib encodes headers as
         # latin-1, so a single en-dash in a title killed the push outright:
         #   UnicodeEncodeError: 'latin-1' codec can't encode character '\u2013'
@@ -1627,6 +1637,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS nearmiss_loc("
               "url TEXT PRIMARY KEY, title TEXT, company TEXT, location TEXT, "
               "bucket TEXT, first_seen TEXT)")
+    pending.ensure(c)
     return c
 
 
@@ -1866,6 +1877,7 @@ def main():
     # ones, so it needs every score - that is the weekly fast.json rebuild,
     # and the one lane this cannot help.
     recurring = 0
+    claimed = set()
     if not a.all:
         claimed = claimed_urls()
         if claimed:
@@ -1873,9 +1885,51 @@ def main():
             shortlist = [j for j in shortlist if j["url"] not in claimed]
             recurring = before_seen - len(shortlist)
 
+    # Postings held because their description would not load (pending.py).
+    # Reporting runs keep out of it: they claim nothing, so they must not
+    # hold anything either.
+    holding = not (a.all or a.no_claim or a.seed)
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    held = pending.load(DB) if holding else {}
+    let_go = set()                  # rows to delete from pending_jd
+    if held:
+        listed = {j["url"] for j in shortlist}
+        for url, row in held.items():
+            if url in claimed:
+                let_go.add(url)     # another lane finished it
+            elif (url not in listed and a.targets == TARGETS
+                  and row["platform"] not in paused
+                  and row["platform"] not in paced):
+                # Only the full sweep revives, and only when the platform is
+                # due: a held posting must not become a way round _cadence.
+                j = pending.revive(row, started)
+                tier, fam = title_match(j["title"], j["company"])
+                if not tier or fam not in fams \
+                        or level_of(j["title"]) not in levels:
+                    print(f">> no longer matches the title rules, letting go: "
+                          f"{j['title']} - {j['company']}")
+                    let_go.add(url)
+                    continue
+                j.update(tier=tier, family=fam)
+                shortlist.append(j)
+        for j in shortlist:
+            if j["url"] in held:
+                j["held_days"] = pending.held_days(held[j["url"]], started)
+
     n_hydrated = sum(1 for j in shortlist if will_hydrate(j))
     with cf.ThreadPoolExecutor(a.workers) as ex:
         shortlist = list(ex.map(hydrate, shortlist))
+    let_go |= {j["url"] for j in shortlist
+               if j["url"] in held and not j.get("no_jd")}
+    # A posting that has been withdrawn while it waited. Claimed so that a
+    # stale listing cannot start the wait again, and named in the digest.
+    closed = [j for j in shortlist if j.get("closed") and holding
+              and (j.get("revived")
+                   or pending.due(held.get(j["url"]), started))]
+    if closed:
+        gone = {j["url"] for j in closed}
+        shortlist = [j for j in shortlist if j["url"] not in gone]
+        let_go |= gone
 
     # Rows that arrived as "N Locations" only have a real location after hydrate,
     # so the geography filter is re-applied to the corrected value. Everything
@@ -1898,7 +1952,10 @@ def main():
     # then - hydrate had read it - and nothing looked at it again.
     before_age = len(shortlist)
     shortlist = [j for j in shortlist
-                 if j["age"] is None or j["age"] <= a.max_age]
+                 if j["age"] is None
+                 # The cap asks whether it was fresh when FOUND, so days
+                 # spent waiting for a description do not count against it.
+                 or j["age"] <= a.max_age + j.get("held_days", 0)]
     dropped_age = before_age - len(shortlist)
 
     if provs:
@@ -1908,11 +1965,21 @@ def main():
                      if not j["provinces"] or (set(j["provinces"]) & provs)]
 
     hits = []
+    waiting = []
     for j in shortlist:
         s, kw, lvl = score(j["title"], j["company"], j["tier"], j["family"], j["blob"])
         if s < a.min_score:
+            if j["url"] in held:
+                let_go.add(j["url"])    # a rule change put it below the floor
             continue
         j.update(score=s, kw=kw, level=lvl)
+        if holding and j.get("no_jd") and s < a.track_min_score:
+            # Over the line on its title alone goes straight out, labelled.
+            # Under it, the score means nothing yet: wait, then file anyway.
+            if not pending.due(held.get(j["url"]), started):
+                waiting.append(j)
+                continue
+            j["force"] = True
         hits.append(j)
 
     conn = db()
@@ -1961,6 +2028,14 @@ def main():
                                (j["url"], j["title"], j["company"], now))
             if cur.rowcount:
                 fresh.append(j)
+        # Same transaction as the claims, so a posting is always in exactly
+        # one of the two tables and a rollback undoes both.
+        for j in waiting:
+            pending.hold(conn, j, now)
+        for j in closed:
+            conn.execute("INSERT OR IGNORE INTO seen VALUES(?,?,?,?)",
+                         (j["url"], j["title"], j["company"], now))
+        pending.release(conn, let_go | {j["url"] for j in hits})
     # fresh is rebuilt from scratch on each attempt: a retry re-runs the
     # INSERTs after a rollback, so appending without clearing would count a
     # posting twice and notify twice.
@@ -2020,6 +2095,7 @@ def main():
          # other, because a sudden fall in `recurring` means boards went
          # quiet while a fall in `matched` only means a slow day.
          + (f" · {recurring} recurring" if recurring else "")
+         + (f" · {len(waiting)} waiting for a description" if waiting else "")
          # Worth showing: these are rows that looked like candidates until their
          # real cities were resolved, so a sudden jump means a board started
          # collapsing its locations rather than that the search got narrower.
@@ -2076,6 +2152,8 @@ def main():
                   f"- {tagstr} · posted {age}",
                   f"- {j['url']}",
                   f"- matched: {', '.join(j['kw']) or '—'}"]
+            if j.get("no_jd"):
+                L.append("- ⚠️ description unavailable, score is title only")
             for warn in (office_mismatch(j), offshore_marker(j)):
                 if warn:
                     L.append(f"- ⚠️ {warn}")
@@ -2083,6 +2161,13 @@ def main():
 
     if not show:
         L.append("_Nothing new. Try `--all`, or lower `--min-score`._")
+    if waiting:
+        L += ["---", "**Description would not load — held and retried, filed "
+                     "anyway after a day:**"] + \
+             [f"- {j['title']} — {j['company']}" for j in waiting]
+    if closed:
+        L += ["---", "**Closed before a description could be read:**"] + \
+             [f"- {j['title']} — {j['company']}" for j in closed]
     if pause_skipped:
         L += ["---", "**Platforms paused — these boards were NOT polled:**"] + \
              [f"- {src}: {pause_skipped[src]} boards, until {paused[src]}"
@@ -2148,7 +2233,8 @@ def main():
             print("\n>> --notify needs a topic: write one to radar/.ntfy_topic "
                   "or set RADAR_NTFY_TOPIC")
         else:
-            worth = [j for j in show if j["score"] >= a.notify_min_score]
+            worth = [j for j in show
+                     if j["score"] >= a.notify_min_score or j.get("force")]
             n = notify(worth, topic)
             if n:
                 print(f"\n>> pushed {n} notification(s) to ntfy topic {topic[:6]}…")
@@ -2179,7 +2265,7 @@ def main():
             track_failed = True
             n = 0
             print(f"\n>> WARNING: could not lock the tracker ({e}). "
-                  f"{len([j for j in show if j['score'] >= a.track_min_score])} "
+                  f"{len([j for j in show if j['score'] >= a.track_min_score or j.get('force')])} "
                   f"posting(s) were NOT written to applications.md"
                   + (" and notifications for them have already been sent."
                      if a.notify else "."), file=sys.stderr)

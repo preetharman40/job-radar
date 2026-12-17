@@ -4098,3 +4098,29 @@ One board left the lane against the previous 71: `successfactors/Celestica`.
 Thirty rejoined, including the eight the veto had evicted *on merit* — they are
 back because they produce other things that still pass, not because the history
 was taken at face value.
+
+## A missing description is not a low score (2026-12-17)
+
+BMO's "AI & Agentic Platform DevOps Engineer" was found on 2026-12-11 and
+never reached the phone or the tracker. Its description request failed,
+`hydrate()` had `except Exception: pass`, and the posting was scored on its
+title: 14 against a threshold of 15. It was then claimed in `seen`, which made
+the miss permanent. With the description it scores 82. Since 2026-12-07 it had
+happened to 12 of 16 new Workday postings.
+
+A posting whose description fails now goes to `pending_jd` instead of `seen`:
+
+- **Over the threshold on its title alone:** filed at once, labelled.
+- **Under it:** held, and retried at every poll its platform is due. The full
+  sweep retries it even when that board read did not list it, because a
+  challenged tenant answers only some search terms. `_cadence` and `_paused`
+  still apply, so this is not a way round either.
+- **After 24h and at least 4 tries:** filed anyway, past the threshold and
+  labelled "score is title only". The try count is there for an outage, when
+  the clock runs and nothing is retried.
+- **Withdrawn while waiting** (404, 410, or Workday's 403 with S22): let go,
+  and named in the digest.
+
+The hold and the claim are written in one transaction, so a posting is always
+in one table or the other. `pending.py` lists what is waiting, the morning
+check prints it, and anything held over 72h fails the selftest.

@@ -72,6 +72,7 @@ private or absent from the owning module's `__all__`.
 | `targets.json` | 562 boards + 85 DevOps-vendor tags. A platform entry may carry per-target options — e.g. SuccessFactors `"feed": true` polls the whole board from one RSS request instead of scraping the search page |
 | `fast.json` | The productive subset — generated, not hand-edited |
 | `seen.sqlite3` | Local memory. Delete and re-`--seed` to reset. |
+| `seen.sqlite3` → `pending_jd` | Postings whose description would not load. Held out of `seen`, retried at every poll of their platform, and filed anyway after 24h. `./pending.py` lists them |
 | `.ntfy_topic` | Push topic — **this string is a password** |
 | `inbox.json` | IMAP **app password** |
 

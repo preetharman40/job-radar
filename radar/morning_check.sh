@@ -147,6 +147,9 @@ for src in sorted(k for k in cad if not k.startswith("_")):
           f"{' - skipped this hour' if state else ' - polling this hour'}")
 EOJ
 echo
+echo "---- 7c. jobs waiting for a description ----"
+./pending.py || bad=1
+echo
 echo "---- 8. boards the mail lane added itself ----"
 # The 19:52 inbox lane resolves employers from the mail to their own ATS board
 # and appends them to targets.json with no human in the loop. Before this

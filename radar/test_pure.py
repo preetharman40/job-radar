@@ -6381,5 +6381,235 @@ class _Err(Exception):
         self.code = code
 
 
+class TestPendingDescriptions(unittest.TestCase):
+    """A posting whose description would not load used to be scored on its
+    title, claimed in `seen` and never tried again. BMO's "AI & Agentic
+    Platform DevOps Engineer" scored 14 that way against a threshold of 15,
+    and 82 with its description. These run the real main()."""
+
+    JD = ("kubernetes terraform aws github actions grafana prometheus "
+          "helm ci/cd python docker")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.db = os.path.join(self.d, "t.sqlite3")
+        self.track = os.path.join(self.d, "apps.md")
+        self.pushed = []
+        self.asked = []
+
+    def _job(self, title="DevOps Engineer II", url="https://x/1", **kw):
+        kw.setdefault("age", 1)
+        return fc.job("fake", "Acme", title, "Toronto, ON", url,
+                      hyd=("fakeplat", "a", 1), **kw)
+
+    def _http(self, code, body=b"<html>"):
+        import io
+        import urllib.error
+        return urllib.error.HTTPError("https://x", code, "no", {},
+                                      io.BytesIO(body))
+
+    def _sweep(self, jobs, answer, extra=(), cfg=None, lane="full"):
+        """answer: None = description loads, an exception = it does not."""
+        import contextlib
+        import io
+        tpath = os.path.join(self.d, "targets.json")
+        with open(tpath, "w") as fh:
+            json.dump({"fake": ["b"], "devops_vendors": [], **(cfg or {})}, fh)
+        use = tpath
+        if lane == "fast":
+            use = os.path.join(self.d, "fast.json")
+            with open(use, "w") as fh:
+                json.dump({"fake": ["b"], "devops_vendors": []}, fh)
+        keep = (jr.DB, jr.TARGETS, sys.argv, jr.notify, jr.ntfy_topic)
+        realh = dict(adapters.HYDRATORS)
+
+        def hyd(j, kind):
+            self.asked.append(j["url"])
+            assert isinstance(kind, tuple), "a revived job must keep its shape"
+            if answer is not None:
+                raise answer
+            j["blob"] += " " + self.JD
+        adapters.ADAPTERS["fake"] = lambda tok: [dict(j) for j in jobs]
+        adapters.HYDRATORS["fakeplat"] = hyd
+        try:
+            jr.DB, jr.TARGETS = self.db, tpath
+            jr.ntfy_topic = lambda: "t"
+            jr.notify = lambda js, tp: self.pushed.extend(js) or len(js)
+            sys.argv = ["job_radar.py", "--targets", use, "--notify",
+                        "--track", "--track-file", self.track, *extra]
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                jr.main()
+            return buf.getvalue()
+        finally:
+            adapters.ADAPTERS.pop("fake", None)
+            adapters.HYDRATORS.clear()
+            adapters.HYDRATORS.update(realh)
+            jr.DB, jr.TARGETS, sys.argv, jr.notify, jr.ntfy_topic = keep
+
+    def _sql(self, q, *args):
+        c = sqlite3.connect(self.db)
+        try:
+            with c:
+                return c.execute(q, args).fetchall()
+        finally:
+            c.close()
+
+    def _state(self):
+        return (self._sql("SELECT count(*) FROM seen")[0][0],
+                self._sql("SELECT count(*) FROM pending_jd")[0][0])
+
+    def _age(self, hours, tries):
+        from datetime import timedelta
+        t = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        self._sql("UPDATE pending_jd SET first_miss=?, found=?, tries=?",
+                  t, t, tries)
+
+    def _tracker(self):
+        if not os.path.exists(self.track):
+            return ""
+        with open(self.track) as fh:
+            return fh.read()
+
+    def test_the_bmo_case(self):
+        out = self._sweep([self._job()], self._http(429))
+        self.assertEqual(self._state(), (0, 1), "held, and NOT claimed")
+        self.assertEqual(self.pushed, [])
+        self.assertIn("1 waiting for a description", out)
+        self.assertIn("DevOps Engineer II", out, "held is not hidden")
+        self._sweep([self._job()], None)
+        self.assertEqual(self._state(), (1, 0))
+        self.assertGreater(self.pushed[0]["score"], 25)
+        self.assertIn("https://x/1", self._tracker())
+
+    def test_it_is_retried_even_when_the_board_read_misses_it(self):
+        self._sweep([self._job()], self._http(429))
+        self._sweep([], None)
+        self.assertEqual([j["url"] for j in self.pushed], ["https://x/1"])
+        live = self._sql("SELECT count(*) FROM live")[0][0]
+        self.assertEqual(live, 1, "only the first sweep really listed it")
+
+    def test_tries_accumulate_and_the_clock_does_not_restart(self):
+        self._sweep([self._job()], self._http(429))
+        first = self._sql("SELECT first_miss FROM pending_jd")
+        self._sweep([self._job()], self._http(429))
+        self._sweep([], self._http(429))
+        self.assertEqual(self._sql("SELECT tries FROM pending_jd"), [(3,)])
+        self.assertEqual(self._sql("SELECT first_miss FROM pending_jd"), first)
+
+    def test_after_a_day_it_is_filed_below_the_threshold_and_labelled(self):
+        self._sweep([self._job()], self._http(429))
+        self._age(25, 7)
+        out = self._sweep([], self._http(429))
+        self.assertEqual(self._state(), (1, 0))
+        self.assertEqual(len(self.pushed), 1)
+        self.assertLess(self.pushed[0]["score"], 15)
+        self.assertIn("https://x/1", self._tracker())
+        self.assertIn("score is title only", self._tracker())
+        self.assertIn("score is title only", out)
+
+    def test_the_clock_alone_is_not_enough(self):
+        """The VM was off for a day: nobody has really retried it yet."""
+        self._sweep([self._job()], self._http(429))
+        self._age(30, 1)
+        self._sweep([], self._http(429))
+        self.assertEqual(self._state(), (0, 1))
+
+    def test_a_title_already_over_the_line_does_not_wait(self):
+        self._sweep([self._job("Associate DevOps Engineer")], self._http(429))
+        self.assertEqual(self._state(), (1, 0))
+        self.assertGreaterEqual(self.pushed[0]["score"], 15)
+        self.assertIn("score is title only", self._tracker())
+
+    def test_a_withdrawn_posting_is_let_go_and_named(self):
+        self._sweep([self._job()], self._http(429))
+        out = self._sweep([], self._http(403, b'{"errorCode":"S22"}'))
+        self.assertEqual(self._state(), (1, 0))
+        self.assertEqual(self.pushed, [])
+        self.assertIn("Closed before a description", out)
+
+    def test_a_plain_403_is_not_a_withdrawal(self):
+        self._sweep([self._job()], self._http(429))
+        self._sweep([], self._http(403))
+        self.assertEqual(self._state(), (0, 1))
+        self._sweep([], self._http(403, b'{"errorCode":"S99"}'))
+        self.assertEqual(self._state(), (0, 1))
+
+    def test_a_paced_or_paused_platform_is_not_asked(self):
+        self._sweep([self._job()], self._http(429))
+        self._sql("UPDATE pending_jd SET platform='workday'")
+        self.asked.clear()
+        off = [(datetime.now().hour + 12) % 24]
+        self._sweep([], None, cfg={
+            "workday": [], jr.PACE_KEY: {"workday": {"hours": off}}})
+        self.assertEqual(self.asked, [], "a held job must not bypass _cadence")
+        self.assertEqual(self._state(), (0, 1))
+
+    def test_the_fast_lane_does_not_revive(self):
+        self._sweep([self._job()], self._http(429))
+        self.asked.clear()
+        self._sweep([], None, lane="fast")
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self._state(), (0, 1))
+
+    def test_reporting_runs_leave_it_alone(self):
+        self._sweep([self._job()], self._http(429))
+        self._sweep([self._job()], None, extra=("--all", "--no-claim"))
+        self.assertEqual(self._state(), (0, 1))
+        # and a report still SHOWS a posting it could not describe
+        out = self._sweep([self._job()], self._http(429),
+                          extra=("--all", "--no-claim"))
+        self.assertIn("1 shown", out)
+        self.assertNotIn("waiting for a description", out)
+
+    def test_waiting_does_not_age_a_posting_out(self):
+        self._sweep([self._job(age=29)], self._http(429))
+        self._age(72, 3)
+        self._sweep([self._job(age=32)], None)
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_but_one_that_was_always_too_old_is_still_dropped(self):
+        self._sweep([self._job(age=None)], self._http(429))
+        self._age(72, 3)
+        real = self._job(age=231)
+        self._sweep([], None)          # control: undated stays in
+        self.assertEqual(len(self.pushed), 1)
+        self._sweep([real], None)
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_claimed_elsewhere_means_done(self):
+        """Two lanes can overlap: one claims while the other is failing."""
+        self._sweep([self._job()], self._http(429))
+        self._sql("INSERT INTO seen VALUES('https://x/1','t','c','n')")
+        self._sweep([self._job()], self._http(429))
+        self.assertEqual(self._state(), (1, 0))
+        self.assertEqual(self.pushed, [])
+
+    def test_hold_never_re_holds_a_claimed_posting(self):
+        import pending
+        c = sqlite3.connect(":memory:")
+        c.execute("CREATE TABLE seen(url TEXT PRIMARY KEY, a, b, c)")
+        pending.ensure(c)
+        c.execute("INSERT INTO seen VALUES('https://x/1','','','')")
+        pending.hold(c, self._job(), "2026-12-17T00:00:00+00:00")
+        self.assertEqual(
+            c.execute("SELECT count(*) FROM pending_jd").fetchone()[0], 0)
+
+    def test_stuck_is_reported(self):
+        import pending
+        rows = {"u": {"first_miss": "2026-12-01T00:00:00+00:00"}}
+        self.assertTrue(pending.stuck(rows, "2026-12-05T00:00:00+00:00"))
+        self.assertFalse(pending.stuck(rows, "2026-12-02T00:00:00+00:00"))
+
+    def test_a_workday_200_without_a_posting_counts_as_a_miss(self):
+        from adapters import workday
+        was = workday.req
+        workday.req = lambda url: {}
+        try:
+            with self.assertRaises(ValueError):
+                workday.hydrate({"blob": "", "location": ""}, ("workday", "u"))
+        finally:
+            workday.req = was
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
