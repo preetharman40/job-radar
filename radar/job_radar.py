@@ -71,6 +71,7 @@ __all__ = [
     "title_match", "level_of", "classify_location", "provinces_of",
     "near_miss", "near_miss_location",
     "arrangement", "canadian_option", "score", "band_of",
+    "CANADA_ELIGIBLE", "scoped",
     # per-posting checks that need the classifier
     "offshore_marker", "office_mismatch",
     # pipeline
@@ -567,6 +568,42 @@ GLOBAL_REMOTE = re.compile(
 # means the req really is US-only.
 US_ONLY = re.compile(
     r"united\s+states|\busa?\b|u\.s\.|us[\s-]+(only|based|remote)", re.I)
+# Does a description open a role filed abroad to someone living in Canada?
+#
+# Deliberately narrow. Measured on Veolia's 36 US remote postings, 2026-12-19:
+# six mention Canada and two mean it ("required to be eligible to lawfully work
+# in Canada"). The other four are a P.Eng. licence, site assignments, a service
+# region and a plant in Edmonton. So the word alone proves nothing; what counts
+# is a statement about where the person may live or be authorised to work.
+CANADA_ELIGIBLE = re.compile(
+    r"(?:eligible|authori[sz]ed|legally\s+(?:entitled|permitted|able)|"
+    r"right|permitted)\s+to\s+(?:lawfully\s+|legally\s+)?work\s+in\s+"
+    r"(?:the\s+)?(?:u\.?s\.?a?|united\s+states)?\s*(?:or|and|/|&)?\s*canada"
+    r"|canadian\s+work\s+authori[sz]ation"
+    r"|(?:remote|remotely|work\s+from\s+home)[^.]{0,40}?"
+    r"(?:in|within|across|from|throughout)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|(?:based|located|resid(?:e|es|ing|ents?))\s+(?:in|of)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|(?:open|available)\s+to\s+(?:candidates|applicants|residents)\s+"
+    r"(?:in|from|across|of)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|anywhere\s+in\s+(?:north\s+america|canada"
+    r"|the\s+(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*canada)"
+    r"|canada[\s-]+(?:based|remote)|remote[\s,(/-]+canada", re.I)
+
+
+def scoped(src, tok, tg):
+    """A plain token with its `_scope` entry folded in, for the fetch only.
+
+    The token stays a string in targets.json because make_fast, inbox and
+    board_health all treat that platform's entries as strings; the scope rides
+    alongside and is joined here, in memory, where the task list is built."""
+    s = ((tg.get("_scope") or {}).get(src) or {}).get(tok) \
+        if isinstance(tok, str) else None
+    return {"name": tok, **s} if s else tok
+
+
 MULTI_HINT = re.compile(r"\b\d+\s+locations?\b|\bmultiple locations\b", re.I)
 # GLOBAL exists only because a req is open to the whole world, so it carries no
 # evidence that THIS role suits you - and the vendor-family rules (support,
@@ -1746,7 +1783,7 @@ def main():
             pace_skipped[src] = len(tg.get(src, []))
             continue
         for tok in tg.get(src, []):
-            for task in adapters.expand(src, tok):
+            for task in adapters.expand(src, scoped(src, tok, tg)):
                 tasks.append((src, task, fn))
 
     jobs, errors = [], []
@@ -1797,7 +1834,13 @@ def main():
     veto_hits = {}
     for j in jobs:
         bucket, keep = classify_location(j["location"])
-        if not keep or bucket not in buckets:
+        # A remote posting filed abroad cannot be judged on its location: the
+        # location says where the requisition lives, and whether someone in
+        # Canada may take it is in the description. It goes through to pass 2
+        # and is decided there. Only if the sweep wants NA-REMOTE at all.
+        abroad = (j.get("remote_abroad") and "NA-REMOTE" in buckets
+                  and not (keep and bucket in buckets))
+        if not abroad and (not keep or bucket not in buckets):
             # The location log is the mirror of the title log below, and it is
             # gated the same way: the posting must be one this sweep would
             # otherwise have SHOWN. Without the title test it would fill with
@@ -1839,6 +1882,8 @@ def main():
             continue
         if j["age"] is not None and j["age"] > a.max_age:
             continue
+        if abroad:
+            j["geo_pending"] = True
         j.update(bucket=bucket, tier=tier, family=fam,
                  provinces=sorted(provinces_of(j["location"])),
                  arrangement=arrangement(j["location"], j.get("blob", "")))
@@ -1951,6 +1996,21 @@ def main():
         shortlist = [j for j in shortlist if j["url"] not in gone]
         let_go |= gone
 
+    # Remote postings filed abroad, now that the description is in hand. Open
+    # to Canada -> NA-REMOTE. Not -> dropped by the re-check below, and counted.
+    # One whose description would not load has nothing to match and lands in
+    # the same branch; it is dropped unclaimed, so the next sweep asks again.
+    abroad_no = 0
+    for j in shortlist:
+        if not j.pop("geo_pending", False):
+            continue
+        if CANADA_ELIGIBLE.search(j.get("blob") or ""):
+            j["bucket"], j["geo_keep"] = "NA-REMOTE", True
+            j["arrangement"] = j.get("arrangement") or "remote"
+        else:
+            j["geo_keep"] = False
+            abroad_no += 1
+
     # Rows that arrived as "N Locations" only have a real location after hydrate,
     # so the geography filter is re-applied to the corrected value. Everything
     # else keeps the verdict pass 1 already reached (geo_keep defaults True).
@@ -1959,7 +2019,7 @@ def main():
                  if j.get("geo_keep", True) and j["bucket"] in buckets
                  and not (j["family"] == "vendor"
                           and j["bucket"] in NO_VENDOR_BUCKETS)]
-    dropped_geo = before_geo - len(shortlist)
+    dropped_geo = before_geo - len(shortlist) - abroad_no
 
     # --max-age again, now that hydrate may have supplied the date.
     #
@@ -2121,6 +2181,8 @@ def main():
          # collapsing its locations rather than that the search got narrower.
          + (f" · {dropped_geo} dropped once \"N Locations\" resolved"
             if dropped_geo else "")
+         + (f" · {abroad_no} remote abroad, not open to Canada"
+            if abroad_no else "")
          + (f" · {dropped_age} dropped once the posting date arrived"
             if dropped_age else "")
          # The title gate finally reporting itself. Not a count of mistakes -

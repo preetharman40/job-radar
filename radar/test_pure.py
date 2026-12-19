@@ -4654,6 +4654,222 @@ class TestHtmlDescriptions(unittest.TestCase):
         self.assertEqual(adapters.TITLE_ONLY, {})
 
 
+class TestScopedCompanyAndRemoteAbroad(unittest.TestCase):
+    """Veolia: 2,465 postings, 500 read, 18 of 37 Canadian ones covered. And a
+    remote role filed under a US address was dropped on its location before
+    anyone read whether it was open to Canada."""
+
+    JD_YES = ("This position is remote and can be located anywhere in North "
+              "America. Kubernetes, Terraform, AWS, CI/CD, Linux.")
+    JD_NO = ("Site assignments shall be in Canada and foreign countries. "
+             "Kubernetes, Terraform, AWS, CI/CD, Linux.")
+
+    def setUp(self):
+        self.S = adapters.smartrecruiters
+        self._req = self.S.req
+        self.d = tempfile.mkdtemp()
+        self.db = os.path.join(self.d, "t.sqlite3")
+        self.track = os.path.join(self.d, "apps.md")
+        self.pushed = []
+
+    def tearDown(self):
+        self.S.req = self._req
+
+    # ---- the adapter -------------------------------------------------------
+    def _row(self, i, country="us", remote=False):
+        return {"id": str(i), "name": f"DevOps Engineer {i}",
+                "releasedDate": "2026-12-18T00:00:00Z",
+                "location": {"fullLocation": f"City, {country.upper()}",
+                             "country": country, "remote": remote}}
+
+    def _wire(self, pages):
+        self.urls = []
+
+        def req(url):
+            self.urls.append(url)
+            for key, rows in pages.items():
+                if key in url:
+                    return {"content": rows, "totalFound": len(rows)}
+            return {"content": [], "totalFound": 0}
+        self.S.req = req
+
+    def test_a_plain_token_is_read_exactly_as_before(self):
+        self._wire({"/companies/Acme/postings?limit=100&offset=0": [self._row(1)]})
+        js = self.S.fetch_smartrecruiters("Acme")
+        self.assertEqual(self.urls, ["https://api.smartrecruiters.com/v1/"
+                                     "companies/Acme/postings?limit=100&offset=0"])
+        self.assertNotIn("remote_abroad", js[0])
+
+    def test_a_scoped_company_is_read_by_country_and_remote(self):
+        self._wire({"&country=ca": [self._row(1, "ca"), self._row(2, "ca", True)],
+                    "&country=us&locationType=REMOTE": [self._row(3, "us", True)]})
+        js = self.S.fetch_smartrecruiters(
+            {"name": "Veolia", "countries": ["ca"], "remote_countries": ["us"]})
+        self.assertEqual([u.split("offset=0")[1] for u in self.urls],
+                         ["&country=ca", "&country=us&locationType=REMOTE"])
+        self.assertEqual([j["url"][-1] for j in js], ["1", "2", "3"])
+        self.assertEqual([bool(j.get("remote_abroad")) for j in js],
+                         [False, False, True])
+        self.assertEqual(js[2]["company"], "Veolia")
+        self.assertEqual(js[2]["hyd"], ("smartrecruiters", "Veolia", "3"))
+
+    def test_a_posting_in_both_lists_is_not_marked_abroad(self):
+        both = self._row(1, "ca", True)
+        self._wire({"&country=ca&locationType=REMOTE": [both],
+                    "&country=ca": [both]})
+        js = self.S.fetch_smartrecruiters(
+            {"name": "V", "countries": ["ca"], "remote_countries": ["ca"]})
+        self.assertEqual(len(js), 1)
+        self.assertNotIn("remote_abroad", js[0])
+
+    def test_the_scope_is_joined_to_a_plain_token_and_nothing_else(self):
+        tg = {"_scope": {"smartrecruiters": {"Veolia": {"countries": ["ca"]}}}}
+        self.assertEqual(jr.scoped("smartrecruiters", "Veolia", tg),
+                         {"name": "Veolia", "countries": ["ca"]})
+        self.assertEqual(jr.scoped("smartrecruiters", "AECOM2", tg), "AECOM2")
+        self.assertEqual(jr.scoped("greenhouse", "Veolia", tg), "Veolia")
+        d = {"name": "Veolia"}
+        self.assertIs(jr.scoped("smartrecruiters", d, tg), d)
+        self.assertEqual(jr.scoped("smartrecruiters", "Veolia", {}), "Veolia")
+
+    def test_the_real_veolia_entry_is_scoped(self):
+        with open(jr.TARGETS) as fh:
+            tg = json.load(fh)
+        self.assertIn("Veolia", tg["smartrecruiters"])
+        self.assertEqual(jr.scoped("smartrecruiters", "Veolia", tg),
+                         {"name": "Veolia", "countries": ["ca"],
+                          "remote_countries": ["us"]})
+        for plat, toks in tg["_scope"].items():
+            for tok in toks:
+                self.assertIn(tok, tg[plat], "a scope for a board not polled")
+
+    # ---- the rule ----------------------------------------------------------
+    def test_statements_that_open_a_role_to_canada(self):
+        for t in (
+            "This position can be based anywhere in North America",
+            "This individual can work anywhere in North America.",
+            "Applicants are required to be eligible to lawfully work in Canada.",
+            "will not sponsor applicants for Canadian work authorization",
+            "Must be authorized to work in the US or Canada",
+            "This is a remote role open to candidates in the United States "
+            "and Canada",
+            "Work remotely from anywhere in Canada",
+            "Remote within the US or Canada",
+            "You must be based in Canada or willing to relocate",
+            "Remote (Canada)", "Canada-based engineers welcome",
+        ):
+            self.assertTrue(jr.CANADA_ELIGIBLE.search(t), t)
+
+    def test_mentions_of_canada_that_do_not(self):
+        """All four are real Veolia US remote postings."""
+        for t in (
+            "Licensed as a Professional Engineer (PE / P.Eng. / Ing.) in a US "
+            "or Canadian jurisdiction, or willingness to obtain licensure",
+            "Site assignments shall be in Canada and foreign countries and "
+            "may involve accommodations at remote work camps",
+            "as needed within the larger West Service Region as well as "
+            "within Canada and the US. Essential Functions",
+            "support for multiple sites, including Bakersfield, CA, and the "
+            "Edmonton, Canada, facility",
+            "Our customers across Canada rely on us.",
+            "Remote within the United States only.",
+        ):
+            self.assertFalse(jr.CANADA_ELIGIBLE.search(t), t)
+
+    # ---- the pipeline ------------------------------------------------------
+    def _sweep(self, jobs, jd, extra=(), cfg=None):
+        tpath = os.path.join(self.d, "targets.json")
+        with open(tpath, "w") as fh:
+            json.dump({"fake": ["b"], "devops_vendors": [], **(cfg or {})}, fh)
+        keep = (jr.DB, jr.TARGETS, sys.argv, jr.notify, jr.ntfy_topic)
+        realh = dict(adapters.HYDRATORS)
+        self.asked = []
+        self.toks = []
+
+        def hyd(j, kind):
+            self.asked.append(j["url"])
+            if isinstance(jd, Exception):
+                raise jd
+            j["blob"] += " " + jd
+        adapters.ADAPTERS["fake"] = lambda tok: (self.toks.append(tok)
+                                                or [dict(j) for j in jobs])
+        adapters.HYDRATORS["fakeplat"] = hyd
+        try:
+            jr.DB, jr.TARGETS = self.db, tpath
+            jr.ntfy_topic = lambda: "t"
+            jr.notify = lambda js, tp: self.pushed.extend(js) or len(js)
+            sys.argv = ["job_radar.py", "--targets", tpath, "--notify",
+                        "--track", "--track-file", self.track, *extra]
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                jr.main()
+            return buf.getvalue()
+        finally:
+            adapters.ADAPTERS.pop("fake", None)
+            adapters.HYDRATORS.clear()
+            adapters.HYDRATORS.update(realh)
+            jr.DB, jr.TARGETS, sys.argv, jr.notify, jr.ntfy_topic = keep
+
+    def _job(self, abroad=True, loc="Remote - Boulder, CO, United States"):
+        j = fc.job("fake", "Acme", "DevOps Engineer II", loc, "https://x/1",
+                   age=1, hyd=("fakeplat", "a", 1))
+        if abroad:
+            j["remote_abroad"] = True
+        return j
+
+    def _count(self, table):
+        c = sqlite3.connect(self.db)
+        try:
+            return c.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        finally:
+            c.close()
+
+    def test_a_us_remote_role_open_to_canada_is_shown_as_na_remote(self):
+        out = self._sweep([self._job()], self.JD_YES)
+        self.assertEqual(len(self.pushed), 1)
+        self.assertEqual(self.pushed[0]["bucket"], "NA-REMOTE")
+        self.assertEqual(self.pushed[0]["arrangement"], "remote")
+        self.assertIn("1 shown", out)
+        self.assertNotIn("not open to Canada", out)
+        self.assertEqual(self._count("seen"), 1)
+
+    def test_one_that_only_mentions_canada_is_dropped_and_counted(self):
+        out = self._sweep([self._job()], self.JD_NO)
+        self.assertEqual(self.pushed, [])
+        self.assertIn("0 shown", out)
+        self.assertIn("1 remote abroad, not open to Canada", out)
+        self.assertNotIn("Locations", out)        # not the other geo counter
+        self.assertEqual(self.asked, ["https://x/1"])
+
+    def test_an_unread_description_decides_nothing_and_holds_nothing(self):
+        import urllib.error
+        self._sweep([self._job()],
+                    urllib.error.HTTPError("u", 429, "", {}, io.BytesIO(b"")))
+        self.assertEqual(self.pushed, [])
+        self.assertEqual((self._count("seen"), self._count("pending_jd")),
+                         (0, 0))
+
+    def test_without_the_mark_a_us_posting_is_dropped_unread_as_before(self):
+        out = self._sweep([self._job(abroad=False)], self.JD_YES)
+        self.assertEqual((self.pushed, self.asked), ([], []))
+        self.assertNotIn("remote abroad", out)
+
+    def test_a_sweep_that_does_not_want_na_remote_does_not_read_them(self):
+        self._sweep([self._job()], self.JD_YES, extra=("--bucket", "CA"))
+        self.assertEqual((self.pushed, self.asked), ([], []))
+
+    def test_the_sweep_hands_the_adapter_the_scoped_target(self):
+        self._sweep([], self.JD_YES,
+                    cfg={"_scope": {"fake": {"b": {"countries": ["ca"]}}}})
+        self.assertEqual(self.toks, [{"name": "b", "countries": ["ca"]}])
+        self._sweep([], self.JD_YES)
+        self.assertEqual(self.toks, ["b"])
+
+    def test_a_marked_posting_that_is_canadian_anyway_is_untouched(self):
+        self._sweep([self._job(loc="Remote - Toronto, ON, Canada")], self.JD_NO)
+        self.assertEqual(len(self.pushed), 1)
+        self.assertEqual(self.pushed[0]["bucket"], "CA")
+
+
 class TestAshbyMissingBoard(unittest.TestCase):
     """Ashby answers HTTP 200 for a board that does not exist.
 

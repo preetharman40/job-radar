@@ -4241,4 +4241,43 @@ The full list is in `targets.json` under `_moved_note_2026_12_19`.
 
 Veolia has 2,465 postings and the SmartRecruiters adapter reads the first 500,
 which covered 18 of its 37 Canadian postings when measured. The per-company
-endpoint accepts `country=ca`; using it is a possible follow-up, not done here.
+endpoint accepts `country=ca`; that follow-up is the next section.
+
+## Reading a large company by country, and remote roles filed abroad (2026-12-19)
+
+**Scope.** `targets.json` may carry `_scope`, keyed by platform and token:
+
+    "_scope": {"smartrecruiters": {"Veolia": {"countries": ["ca"],
+                                              "remote_countries": ["us"]}}}
+
+The token stays a plain string in its platform list, because `make_fast`,
+`inbox` and `board_health` treat SmartRecruiters entries as strings;
+`job_radar.scoped()` joins the two in memory where the task list is built.
+For a scoped company the adapter asks for `country=ca` (all 37 Canadian
+postings, where the unscoped read reached 18) and then
+`country=us&locationType=REMOTE` (36 postings). `board_health` still samples
+the unscoped company.
+
+**Remote roles filed abroad.** A remote posting under a US address classifies
+as `US-ONLY` and was dropped in pass 1, before its description was read, so a
+role open to people in Canada was invisible. The location says where the
+requisition lives; who may take it is in the text. Postings from
+`remote_countries` are marked `remote_abroad`, pass the location filter
+provisionally, and are decided after hydrate by `CANADA_ELIGIBLE`:
+
+- open to Canada → bucket `NA-REMOTE`, shown and scored like any other;
+- not → dropped, counted in the footer as "N remote abroad, not open to
+  Canada", and not claimed.
+
+The pattern is narrow on purpose. Of Veolia's 36 US remote postings, eight
+mention Canada or North America and seven mean it: "can be based anywhere in
+North America", "required to be eligible to lawfully work in Canada". The rest
+are a P.Eng. licence, site assignments in Canada and a service region. A bare
+"Canada" therefore proves nothing; the pattern wants a statement about where
+the person may live or be authorised to work.
+
+This applies only to postings an adapter marks, and today only a scoped
+SmartRecruiters company does. Every other platform still drops a US remote
+posting on its location. Widening it means reading the description of every
+US remote posting that passes the title rules, which is a cost and a
+false-positive question that has not been measured.
