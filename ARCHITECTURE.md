@@ -2173,7 +2173,8 @@ employer in Alberta and was previously on the manual-check list.
 
 The job list is client-side, but it is driven by a plain JSON facet API:
 
-    GET /ajax/jobs/<search_id>/add/<facet>/<value>
+    GET /ajax/jobs/<search_id>/add/<facet>/<value>      (search_id: read off
+                                                         /jobs/search each run)
       -> {"Status":"OK","UserMessage":"<count>","Result":"<new_search_id>"}
 
 Adding a facet does not return jobs; it mints a **new search id** that you then
@@ -4154,6 +4155,31 @@ The wider fault was an unmeasured claim. `adapters.IN_LIST` now names the
 platforms that claim to list descriptions, import fails if a platform has
 neither a `hydrate()` nor an entry there, and selftest reads one live board
 per listed platform and fails if the median text beyond the title is under
-150 characters. `html` (one board, Alberta Health Services) is the declared
-exception in `adapters.TITLE_ONLY`: its list page carries titles only and it
-has no description fetch yet.
+150 characters. `html` (one board, City of Calgary) is the declared exception
+in `adapters.TITLE_ONLY`: its list page carries titles only and it has no
+description fetch yet. *(This paragraph first named Alberta Health Services
+as the `html` board. That was wrong: AHS is the Taleo board. See below.)*
+
+## Alberta Health Services: an expired search id and a teaser (2026-12-19)
+
+Two faults on the one Taleo board, found while adding its description fetch.
+
+**The search id expired.** Every facet call hangs off a base search id, and
+`targets.json` stored one (`146469417`) that had worked since October. On the
+night of 2026-12-18 it began answering HTTP 500, and its result page 404. All
+six queries failed on every sweep, and because the adapter wrapped each call
+in `except: return []`, the board reported zero postings rather than an error.
+Nothing flagged it; it was found by hand the next morning. The adapter now
+reads the current id off the site's own `/jobs/search` page, once per run, and
+`search_id` is gone from the target. A refused facet call, a bad `Status`, or
+a search page with no id is raised, so the sweep footer and board health see a
+broken board as broken. A query that matches nothing is still just empty.
+
+**The list is a teaser.** The result card carries about 270 characters of the
+posting. That was enough to pass the first version of the selftest measurement
+(threshold 150) and not enough to score on. Taleo now has a `hydrate()` that
+reads the posting page and takes the `job_description` block, which contains
+the qualifications, and stops at the first block after it: the rest of the
+page is 30 KB of search box, related links and footer. The selftest threshold
+is now 1000 characters; the platforms that really list descriptions measure
+3,800 and up.

@@ -4435,6 +4435,122 @@ class TestRipplingAndOracleDescriptions(unittest.TestCase):
         self.assertNotIn("oracle", adapters.IN_LIST)
 
 
+class TestTaleoSearchIdAndDescriptions(unittest.TestCase):
+    """2026-12-19: the search id stored in targets.json expired overnight.
+    Every facet call answered 500, the adapter turned each into [], and
+    Alberta Health Services read as "nothing open". Separately, the list card
+    was only ever a 270-character teaser."""
+
+    LIST = ('<div id="job_list_1"><a href="https://c.example/jobs/devops-1" '
+            'class="job_link font_bold">DevOps Analyst</a>'
+            '<span class="location"> Edmonton </span>'
+            '<span class="category"> Information Technology </span>'
+            '<p class="jlr_description">Short teaser</p></div>'
+            '<div class="jPaginationHldr"></div>')
+    PAGE = ('<div class="job_description"><h3>Description:</h3>'
+            '<p>You will run ' + 'Kubernetes and Terraform ' * 8 + '</p>'
+            '<div class="job_qualifications"><p>Ansible required</p></div>'
+            '</div><div class="job_inside_info">x</div>'
+            '<div id="right_bar"><a>Security jobs</a> Jenkins footer</div>')
+
+    def setUp(self):
+        self.T = adapters.taleo
+        self._keep = (self.T.req, self.T.get_text)
+        self.T._SID.clear()
+        self.got = []
+
+    def tearDown(self):
+        self.T.req, self.T.get_text = self._keep
+        self.T._SID.clear()
+
+    def _wire(self, search_page='<a href="/ajax/jobs/777/add/category/1">',
+              claim=None):
+        def get_text(url):
+            self.got.append(url)
+            if url.endswith("/jobs/search"):
+                return search_page
+            if "/jobs/search/" in url:
+                return self.LIST
+            return self.PAGE
+
+        def req(url):
+            self.got.append(url)
+            if isinstance(claim, Exception):
+                raise claim
+            return claim or {"Status": "OK", "UserMessage": "1",
+                             "Result": "888"}
+        self.T.get_text, self.T.req = get_text, req
+
+    def _t(self, q=("category", "177")):
+        return {"name": "AHS", "base": "https://c.example", "_query": q}
+
+    def test_the_search_id_comes_from_the_site_not_the_config(self):
+        self._wire()
+        t = self._t()
+        t["search_id"] = "146469417"         # a stale one must be ignored
+        jobs = self.T.fetch_taleo(t)
+        self.assertIn("https://c.example/ajax/jobs/777/add/category/177"
+                      "?keywords=177", self.got)
+        self.assertFalse(any("146469417" in u for u in self.got))
+        self.assertEqual([j["title"] for j in jobs], ["DevOps Analyst"])
+
+    def test_the_search_page_is_read_once_for_all_the_queries(self):
+        self._wire()
+        for q in (("category", "177"), ("keywords", "cloud"),
+                  ("keywords", "network")):
+            self.T.fetch_taleo(self._t(q))
+        self.assertEqual(
+            sum(u.endswith("/jobs/search") for u in self.got), 1)
+
+    def test_a_refused_facet_call_is_an_error_not_an_empty_board(self):
+        import urllib.error
+        self._wire(claim=urllib.error.HTTPError("u", 500, "", {}, None))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.T.fetch_taleo(self._t())
+
+    def test_a_bad_status_or_missing_id_is_an_error(self):
+        self._wire(claim={"Status": "ERROR"})
+        with self.assertRaises(ValueError):
+            self.T.fetch_taleo(self._t())
+        self._wire(claim={"Status": "OK", "UserMessage": "3", "Result": ""})
+        with self.assertRaises(ValueError):
+            self.T.fetch_taleo(self._t())
+
+    def test_a_search_page_with_no_id_is_an_error(self):
+        self._wire(search_page="<html>redesigned</html>")
+        with self.assertRaises(ValueError):
+            self.T.fetch_taleo(self._t())
+
+    def test_a_query_that_matches_nothing_is_still_just_empty(self):
+        self._wire(claim={"Status": "OK", "UserMessage": "0", "Result": "9"})
+        self.assertEqual(self.T.fetch_taleo(self._t()), [])
+
+    def test_list_rows_ask_for_their_posting_page(self):
+        self._wire()
+        j, = self.T.fetch_taleo(self._t())
+        self.assertEqual(j["hyd"], ("taleo", "https://c.example/jobs/devops-1"))
+        self.assertTrue(jr.will_hydrate(j))
+        self.assertIn("taleo", adapters.HYDRATORS)
+        self.assertNotIn("taleo", adapters.IN_LIST)
+
+    def test_hydrate_reads_the_posting_and_stops_where_it_ends(self):
+        self._wire()
+        j = {"blob": "DevOps Analyst Edmonton"}
+        self.T.hydrate(j, ("taleo", "https://c.example/jobs/devops-1"))
+        self.assertIn("Kubernetes and Terraform", j["blob"])
+        self.assertIn("Ansible required", j["blob"])
+        self.assertNotIn("Jenkins", j["blob"])       # site furniture
+        self.assertNotIn("Security jobs", j["blob"])
+
+    def test_a_posting_page_with_no_description_raises(self):
+        self._wire()
+        self.PAGE = "<html><div id='right_bar'>Jenkins</div></html>"
+        j = {"blob": "t"}
+        with self.assertRaises(ValueError):
+            self.T.hydrate(j, ("taleo", "https://c.example/jobs/devops-1"))
+        self.assertEqual(j["blob"], "t")
+
+
 class TestAshbyMissingBoard(unittest.TestCase):
     """Ashby answers HTTP 200 for a board that does not exist.
 

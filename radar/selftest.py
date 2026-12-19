@@ -989,8 +989,11 @@ def _in_list():
             if t.get(plat):
                 bad.append(f"{plat}: no postings to measure {err}".strip())
             continue
+        # 1000, not 150: Taleo's list carries a 270-character teaser, which
+        # passed the first version of this check and is still not a
+        # description. The real ones measure 3,800 and up.
         med = int(statistics.median(sizes))
-        (ok if med >= 150 else bad).append(f"{plat} {med}")
+        (ok if med >= 1000 else bad).append(f"{plat} {med}")
     note = f"; known title-only: {', '.join(skipped)}" if skipped else ""
     if bad:
         return False, ("TITLE ONLY, needs a hydrate: " + "; ".join(bad) + note)

@@ -52,10 +52,12 @@ HYDRATORS = {k: m.hydrate for k, m in _MODULES.items() if hasattr(m, "hydrate")}
 # carry a title and a location and nothing else, and every posting on them was
 # scored on its title. So the claim is written down here, where a new adapter
 # has to make it out loud, and selftest measures it against a live board.
-# `html` is the known exception: one board (Alberta Health Services), a list
-# page of titles, and no description fetch yet.
-IN_LIST = ("amazon", "html", "lever", "recruitee", "taleo", "teamtailor",
-           "workable", "wpjobs")
+# `html` is the known exception: one board (City of Calgary), a list page of
+# titles, and no description fetch yet. Taleo was here too until 2026-12-19:
+# its list carries a 270-character teaser, enough to pass the measurement and
+# not enough to score a posting on.
+IN_LIST = ("amazon", "html", "lever", "recruitee", "teamtailor", "workable",
+           "wpjobs")
 TITLE_ONLY = {"html": "list page carries titles only; no description fetch"}
 
 _EXPAND = {k: m.expand for k, m in _MODULES.items() if hasattr(m, "expand")}

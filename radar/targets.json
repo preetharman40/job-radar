@@ -1203,7 +1203,6 @@
     {
       "name": "Alberta Health Services",
       "base": "https://careers.albertahealthservices.ca",
-      "search_id": "146469417",
       "queries": [
         [
           "category",
