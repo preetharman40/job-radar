@@ -4551,6 +4551,109 @@ class TestTaleoSearchIdAndDescriptions(unittest.TestCase):
         self.assertEqual(j["blob"], "t")
 
 
+class TestHtmlDescriptions(unittest.TestCase):
+    """The generic HTML board (City of Calgary) listed titles and closing
+    dates and was scored on those. A target now says where the description is
+    on a posting page."""
+
+    LIST = ('<table><tr><td><a href="https://r.example/job?JobOpeningId=7">'
+            'DevOps Specialist</a></td><td>Closing date: 2026/12/22</td></tr>'
+            '</table>')
+    PAGE = ("<div>Search Results Jenkins nav</div>"
+            "<span class='ps_box-value' id=DESC$0 ><p>Run the "
+            + "Kubernetes platform. " * 6 + "</p></span>"
+            "<div id='winA'>label</div>"
+            "<span class='ps_box-value' id=DESC$1 ><p>Terraform required</p>"
+            "</span><div class='x' id='winEND'>Sign In Ansible footer</div>")
+    DD = {"start": r"id=DESC\$\d+\s*>", "end": r"<div[^>]*id='winEND",
+          "cookies": True}
+
+    def setUp(self):
+        self.H = adapters.html
+        self._keep = (self.H.get_text, self.H._page)
+        self.calls = []
+
+    def tearDown(self):
+        self.H.get_text, self.H._page = self._keep
+
+    def _wire(self, page=None):
+        self.H.get_text = lambda url, **k: self.LIST
+
+        def _page(url, cookies, timeout=25):
+            self.calls.append((url, cookies))
+            return self.PAGE if page is None else page
+        self.H._page = _page
+
+    def _target(self, **kw):
+        return {"name": "City", "url": "https://c.example/careers",
+                "default_location": "Calgary, AB", **kw}
+
+    def test_a_target_with_a_description_block_is_read_in_pass_two(self):
+        self._wire()
+        j, = self.H.fetch_html(self._target(description=self.DD))
+        self.assertEqual(j["hyd"], ("html", "https://r.example/job?JobOpeningId=7",
+                                    self.DD["start"], self.DD["end"], True))
+        self.assertTrue(jr.will_hydrate(j))
+        json.dumps(j["hyd"])                 # a held posting stores it as JSON
+
+    def test_a_target_without_one_gets_no_request(self):
+        self._wire()
+        j, = self.H.fetch_html(self._target())
+        self.assertIsNone(j["hyd"])
+        self.assertFalse(jr.will_hydrate(j))
+
+    def test_every_block_is_read_and_nothing_around_them(self):
+        self._wire()
+        j = {"blob": "DevOps Specialist Calgary"}
+        self.H.hydrate(j, ("html", "u", self.DD["start"], self.DD["end"], True))
+        self.assertEqual(self.calls, [("u", True)])
+        self.assertIn("Kubernetes platform", j["blob"])
+        self.assertIn("Terraform required", j["blob"])
+        self.assertNotIn("Jenkins", j["blob"])       # before the first block
+        self.assertNotIn("Ansible", j["blob"])       # after the last one
+        self.assertNotIn("<", j["blob"])
+        self.assertNotIn("DESC", j["blob"])          # the marker itself
+
+    def test_no_end_marker_reads_to_the_end_of_the_page(self):
+        self._wire()
+        j = {"blob": "t"}
+        self.H.hydrate(j, ("html", "u", self.DD["start"], "", False))
+        self.assertIn("Ansible footer", j["blob"])
+        self.assertEqual(self.calls, [("u", False)])
+
+    def test_the_cookie_refusal_page_raises_so_the_posting_is_held(self):
+        self._wire(page="<html>You must have cookies enabled</html>")
+        j = {"blob": "t"}
+        with self.assertRaises(ValueError):
+            self.H.hydrate(j, ("html", "u", self.DD["start"], self.DD["end"], True))
+        self.assertEqual(j["blob"], "t")
+
+    def test_an_empty_block_raises(self):
+        self._wire(page="<span id=DESC$0 ><p> </p></span><div id='winEND'>")
+        with self.assertRaises(ValueError):
+            self.H.hydrate({"blob": "t"}, ("html", "u", self.DD["start"],
+                                           self.DD["end"], True))
+
+    def test_a_cookie_jar_is_used_only_when_the_target_asks(self):
+        self.H._page = self._keep[1]
+        got = []
+        self.H.get_text = lambda url, **k: got.append(url) or "plain"
+        self.assertEqual(self.H._page("https://x", False), "plain")
+        self.assertEqual(got, ["https://x"])
+
+    def test_the_real_calgary_target_is_configured(self):
+        with open(jr.TARGETS) as fh:
+            tg = json.load(fh)
+        for t in tg["html"]:
+            dd = t.get("description") or {}
+            self.assertTrue(dd.get("start"), t.get("name"))
+            re.compile(dd["start"])
+            re.compile(dd.get("end", ""))
+        self.assertIn("html", adapters.HYDRATORS)
+        self.assertNotIn("html", adapters.IN_LIST)
+        self.assertEqual(adapters.TITLE_ONLY, {})
+
+
 class TestAshbyMissingBoard(unittest.TestCase):
     """Ashby answers HTTP 200 for a board that does not exist.
 

@@ -1014,7 +1014,12 @@
       "name": "City of Calgary",
       "url": "https://www.calgary.ca/careers.html",
       "link_re": "recruiting\\.calgary\\.ca",
-      "default_location": "Calgary, AB"
+      "default_location": "Calgary, AB",
+      "description": {
+        "start": "id=HRS_SCH_PSTDSC_DESCRLONG\\$\\d+\\s*>",
+        "end": "<div[^>]*id='win0div\\$ICField",
+        "cookies": true
+      }
     }
   ],
   "devops_vendors": [

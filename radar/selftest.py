@@ -994,6 +994,12 @@ def _in_list():
         # description. The real ones measure 3,800 and up.
         med = int(statistics.median(sizes))
         (ok if med >= 1000 else bad).append(f"{plat} {med}")
+    # An `html` board is read in pass 2 only if its target says where the
+    # description is on a posting page. One without that is scored on titles.
+    for tg in t.get("html") or []:
+        if not (tg.get("description") or {}).get("start"):
+            bad.append(f"html/{tg.get('name', tg.get('url'))}: "
+                       "no `description` block in its target")
     note = f"; known title-only: {', '.join(skipped)}" if skipped else ""
     if bad:
         return False, ("TITLE ONLY, needs a hydrate: " + "; ".join(bad) + note)

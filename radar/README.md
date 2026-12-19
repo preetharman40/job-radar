@@ -73,7 +73,7 @@ private or absent from the owning module's `__all__`.
 | `fast.json` | The productive subset — generated, not hand-edited |
 | `seen.sqlite3` | Local memory. Delete and re-`--seed` to reset. |
 | `seen.sqlite3` → `pending_jd` | Postings whose description would not load. Held out of `seen`, retried at every poll of their platform, and filed anyway after 24h. `./pending.py` lists them |
-| `adapters.IN_LIST` | The seven platforms trusted to carry the description in their list response. Selftest measures one live board for each. Rippling, Oracle and Taleo were on this list wrongly until December 2026 and now fetch the description per finalist |
+| `adapters.IN_LIST` | The six platforms trusted to carry the description in their list response. Selftest measures one live board for each. Rippling, Oracle, Taleo and the `html` board were on this list wrongly until December 2026 and now fetch the description per finalist |
 | `.ntfy_topic` | Push topic — **this string is a password** |
 | `inbox.json` | IMAP **app password** |
 

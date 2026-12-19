@@ -4183,3 +4183,21 @@ the qualifications, and stops at the first block after it: the rest of the
 page is 30 KB of search box, related links and footer. The selftest threshold
 is now 1000 characters; the platforms that really list descriptions measure
 3,800 and up.
+
+## City of Calgary: the last board scored on titles (2026-12-19)
+
+The generic `html` adapter reads one board, the City of Calgary careers page:
+a table of titles and closing dates, 71 characters beyond the title. Postings
+link to the City's PeopleSoft site, which answers "You must have cookies
+enabled" to a client that will not carry its session cookie across its own
+redirect, so the description had never been read.
+
+A target now carries a `description` block: a `start` regex, an `end` regex
+and a `cookies` flag. The posting is split across four `DESCRLONG` blocks, so
+the text runs from the first `start` match to the first `end` after the last
+one. The cookie jar lives for one request; there is no login and no stored
+session, and `recruiting.calgary.ca` publishes no robots.txt.
+
+With that, `adapters.TITLE_ONLY` is empty and `IN_LIST` is down to six
+platforms, each measured by selftest. Selftest also fails on any `html` target
+with no `description` block, since that is a board scored on titles.
