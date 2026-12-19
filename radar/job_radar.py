@@ -51,9 +51,10 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import adapters                                                   # noqa: E402
-from adapters import ADAPTERS, WD_READS, WD_TRUNCATED             # noqa: E402
+from adapters import ADAPTERS, WD_READS, WD_TERMS, WD_TRUNCATED   # noqa: E402
 from fetchcore import CF_MITIGATED, days_ago                       # noqa: E402
 import pending                                                    # noqa: E402
+import reads                                                      # noqa: E402
 
 # What the rest of the radar may read off this module. Everything here is
 # this file's own: paths, the classifier, the scorer, the tracker, the locks
@@ -82,7 +83,7 @@ __all__ = [
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
     "atomic_write", "PAUSE_KEY", "paused_sources", "PACE_KEY",
-    "paced_sources", "ACCEPT_KEY", "accepted_refusals",
+    "paced_sources", "retry_sources", "polls_per_day", "ACCEPT_KEY", "accepted_refusals",
     "notify", "ntfy_topic",
 ]
 
@@ -1072,6 +1073,16 @@ def accepted_refusals(tg, now=None):
 PACE_KEY = "_cadence"
 
 
+def _board_name(tok):
+    return tok.get("name", str(tok)) if isinstance(tok, dict) else tok
+
+
+def _paced_platforms(tg):
+    raw = tg.get(PACE_KEY) or {}
+    return ({k for k in raw if not k.startswith("_")}
+            if isinstance(raw, dict) else set())
+
+
 def paced_sources(tg, now=None):
     """-> ({platform: "why it is not polled now"}, [complaint, ...])
 
@@ -1128,6 +1139,64 @@ def paced_sources(tg, now=None):
         skip[src] = (f"polls at {', '.join('%02d:00' % h for h in sorted(hours))} "
                      f"- next {nxt}")
     return skip, problems
+
+
+def retry_sources(tg, now=None):
+    """-> ({platform, ...} in a retry hour right now, [complaint, ...])
+
+    A paced platform may also list `retry_hours`. In those hours it is still
+    not polled - except for the boards whose last attempt was not a full
+    read, which get one more try (reads.to_retry picks them). Written for
+    Workday on 2026-12-19: Cloudflare's challenge is per request and comes
+    in waves, so a board refused at 11:07 and 11:37 waited for 15:07, and
+    seven boards had gone 36 hours or more without a read.
+
+    This costs the boards that answered nothing, which is the difference
+    from simply adding slots to `hours`.
+
+    A malformed `retry_hours` means NO retries and a complaint. That is the
+    opposite of how a malformed `hours` fails, on purpose: the slots are the
+    coverage and must fail toward polling, while a retry is extra requests
+    and must not be sent on the strength of a typo.
+    """
+    raw = tg.get(PACE_KEY) or {}
+    now = now or datetime.now().astimezone()
+    live, problems = set(), []
+    if not isinstance(raw, dict):
+        return set(), []                  # paced_sources already complains
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_") or not isinstance(spec, dict):
+            continue
+        if "retry_hours" not in spec:
+            continue
+        hours = spec["retry_hours"]
+        bad = (not isinstance(hours, list) or not hours or
+               [h for h in hours if not isinstance(h, int)
+                or isinstance(h, bool) or not 0 <= h <= 23])
+        if bad:
+            problems.append(f"{src}: retry_hours must be a non-empty list of "
+                            f"integers 0-23, got {hours!r} - NOT retrying")
+            continue
+        if now.hour in hours:
+            live.add(src)
+    return live, problems
+
+
+def polls_per_day(spec, runs_per_hour=2):
+    """-> attempts per board per day under one `_cadence` entry, or None.
+
+    The daily lane runs at :07 and :37, so a slot hour is two polls. A retry
+    hour is ONE attempt whatever the lane does, because reads.to_retry will
+    not try a board twice in a clock hour. The refusal ceilings in
+    `_accepted` are sized from this, in selftest and in the tests, so it
+    lives in one place.
+    """
+    hours = spec.get("hours") if isinstance(spec, dict) else None
+    if not isinstance(hours, list) or not hours:
+        return None
+    again = spec.get("retry_hours")
+    return (len(hours) * runs_per_hour
+            + (len(again) if isinstance(again, list) else 0))
 
 
 PAUSE_KEY = "_paused"
@@ -1691,6 +1760,7 @@ def db():
               "url TEXT PRIMARY KEY, title TEXT, company TEXT, location TEXT, "
               "bucket TEXT, first_seen TEXT)")
     pending.ensure(c)
+    reads.ensure(c)
     return c
 
 
@@ -1802,7 +1872,12 @@ def main():
     tasks = []
     paused, pause_problems = paused_sources(tg)
     paced, pace_problems = paced_sources(tg)
-    pause_skipped, pace_skipped = {}, {}
+    retrying, retry_problems = retry_sources(tg)
+    # Reporting runs claim nothing, so a board they read has not had its
+    # postings filed: they neither record a read nor act on the record.
+    recording = not (a.all or a.no_claim or a.seed)
+    known_reads = reads.load(DB) if recording and retrying & set(paced) else {}
+    pause_skipped, pace_skipped, retried = {}, {}, {}
     for src, fn in ADAPTERS.items():
         if src in paused:
             # Counted, not silently dropped: the footer prints how many boards
@@ -1813,13 +1888,23 @@ def main():
             # Same contract as a pause: skipped, counted, and said out loud.
             # A pause is checked first because it is the stronger statement -
             # a platform that is both paused and paced is paused.
-            pace_skipped[src] = len(tg.get(src, []))
-            continue
-        for tok in tg.get(src, []):
+            # In a retry hour the boards not read in full last time get one
+            # more try; the rest are skipped exactly as before.
+            toks = tg.get(src, [])
+            again = (reads.to_retry(known_reads, src, map(_board_name, toks))
+                     if src in retrying else set())
+            pace_skipped[src] = len(toks) - len(again)
+            if not again:
+                continue
+            retried[src] = sorted(again)
+            toks = [t for t in toks if _board_name(t) in again]
+        else:
+            toks = tg.get(src, [])
+        for tok in toks:
             for task in adapters.expand(src, scoped(src, tok, tg)):
                 tasks.append((src, task, fn))
 
-    jobs, errors = [], []
+    jobs, errors, failed = [], [], set()
     with cf.ThreadPoolExecutor(a.workers) as ex:
         futs = {ex.submit(fn, tok): (src, tok) for src, tok, fn in tasks}
         for f in cf.as_completed(futs):
@@ -1829,6 +1914,18 @@ def main():
                 jobs.extend(f.result())
             except Exception as e:
                 errors.append(f"{src}/{label}: {type(e).__name__} {e}")
+                failed.add((src, label))
+
+    # What each board on a paced platform gave us this run, written down with
+    # the claims further on. See reads.py.
+    read_now = {}
+    for src in sorted({s for s, _, _ in tasks} & _paced_platforms(tg)
+                      if recording else ()):
+        names = sorted({_board_name(t) for s, t, _ in tasks if s == src})
+        lost = {n for s, n in failed if s == src}
+        read_now[src] = (
+            reads.workday_outcomes(names, list(WD_READS), dict(WD_TERMS), lost)
+            if src == "workday" else reads.plain_outcomes(names, lost))
 
     # The same posting arrives more than once: a Workday req matches several
     # keyword queries, and some boards list one req under several countries
@@ -2175,6 +2272,11 @@ def main():
         for j in abroad_no:
             conn.execute("INSERT OR REPLACE INTO abroad_no VALUES(?,?,?,?)",
                          (j["url"], j["title"], j["company"], now))
+        # With the claims, not before them: "read in full" has to mean the
+        # postings were filed, or a retry is skipped for a board whose jobs
+        # were lost when this transaction rolled back.
+        for src, outcomes in read_now.items():
+            reads.record(conn, src, outcomes, now)
     # fresh is rebuilt from scratch on each attempt: a retry re-runs the
     # INSERTs after a rollback, so appending without clearing would count a
     # posting twice and notify twice.
@@ -2329,6 +2431,19 @@ def main():
         L += ["---", "**`_cadence` is malformed — the platforms below are "
                      "being polled every run:**"] + \
              [f"- ⚠️ {p}" for p in pace_problems]
+    if retried:
+        L += ["---", "**Retried — boards not read in full at their last "
+                     "attempt:**"]
+        for src in sorted(retried):
+            got = collections.Counter(
+                what for what, _ in read_now.get(src, {}).values())
+            L.append(f"- {src}: {len(retried[src])} boards — "
+                     f"{got[reads.FULL]} now read in full, "
+                     f"{got[reads.PART]} in part, "
+                     f"{got[reads.REFUSED]} refused again")
+    if retry_problems:
+        L += ["---", "**`retry_hours` is malformed — no board is being "
+                     "retried:**"] + [f"- ⚠️ {p}" for p in retry_problems]
     if errors:
         # A bot challenge and a dead token are the same string to the eye -
         # "HTTPError" - and they need OPPOSITE remedies. board_health has

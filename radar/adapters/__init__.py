@@ -74,9 +74,9 @@ def expand(src, tok):
 # on. WD_TRUNCATED and WD_READS are here because the sweep report is written
 # by job_radar and what they describe is decided inside the adapter.
 __all__ = ["ADAPTERS", "HYDRATORS", "IN_LIST", "TITLE_ONLY", "WD_READS",
-           "WD_TRUNCATED", "expand", "platform"]
+           "WD_TERMS", "WD_TRUNCATED", "expand", "platform"]
 
-from .workday import WD_READS, WD_TRUNCATED                        # noqa: E402,F401
+from .workday import WD_READS, WD_TERMS, WD_TRUNCATED              # noqa: E402,F401
 
 
 def platform(name):

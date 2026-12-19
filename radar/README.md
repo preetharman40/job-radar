@@ -22,6 +22,7 @@ python3 serve.py                # web view on :8737
 | `make_fast.py` | Regenerate `fast.json` from a full sweep's digest |
 | `backup.sh` | Daily snapshot of the three unregeneratable files |
 | `board_health.py` | Boards that quietly stopped returning jobs |
+| `reads.py` | When each Workday board was last read in full, from the sweeps themselves |
 | `verify_tracked.py` | Are the tracked postings still open. linkedin.com and other aggregator hosts are never fetched, so those rows are judged on age alone and labelled `stale` after `AGGREGATOR_STALE_DAYS` (10) — a label, never a deletion |
 | `ratecheck.py` | Did the Workday burst cap hold |
 | `purge_expired.py` | Delete dead postings — keeps anything already applied to |
@@ -74,6 +75,7 @@ private or absent from the owning module's `__all__`.
 | `seen.sqlite3` | Local memory. Delete and re-`--seed` to reset. |
 | `seen.sqlite3` → `pending_jd` | Postings whose description would not load. Held out of `seen`, retried at every poll of their platform, and filed anyway after 24h. `./pending.py` lists them |
 | `seen.sqlite3` → `abroad_no` | US remote postings whose description was read and does not open the role to Canada. Not fetched again for 14 days. Separate from `seen`, which means the radar showed you the posting |
+| `seen.sqlite3` → `board_reads` | For each Workday board: the last attempt, the last read of any kind, and the last read **in full**. Written by every sweep that polls it. Decides which boards are retried between slots, and feeds the morning check. `./reads.py` prints it |
 | `adapters.IN_LIST` | The six platforms trusted to carry the description in their list response. Selftest measures one live board for each. Rippling, Oracle, Taleo and the `html` board were on this list wrongly until December 2026 and now fetch the description per finalist |
 | `.ntfy_topic` | Push topic — **this string is a password** |
 | `inbox.json` | IMAP **app password** |

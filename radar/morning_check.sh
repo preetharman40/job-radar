@@ -79,6 +79,7 @@ import selftest
 try:
     c = sqlite3.connect("file:seen.sqlite3?mode=ro", uri=True)
     rows = list(c.execute("SELECT platform, errors FROM board_health"))
+    taken = c.execute("SELECT MAX(checked) FROM board_health").fetchone()[0]
 except sqlite3.Error as e:
     print(f"  !! cannot read board_health ({e})")
     raise SystemExit
@@ -88,15 +89,26 @@ for plat, errs in rows:
     if (errs or 0) > 0:
         bad[plat] += 1
 hurt = sorted((b / tot[p], p) for p, b in bad.items() if b)
+# The health check runs at 06:50 on weekdays, so on a Saturday afternoon this
+# is Friday morning's answer. Say how old it is rather than let it read as now.
+when = selftest.snapshot_age(taken)
 if not hurt:
-    print("  coverage: every board on every platform answered its last check")
+    print(f"  coverage: every board on every platform answered its last "
+          f"health check ({when})")
 else:
-    print("  coverage - boards that did NOT answer their last health check:")
+    print(f"  coverage - boards that did NOT answer their last health check "
+          f"({when}):")
     for frac, p in reversed(hurt):
         gate = "" if tot[p] < selftest.DARK_MIN_BOARDS else \
             f", dark at {int(tot[p] * selftest.DARK_FRAC) + 1}"
         print(f"    {p:16} {bad[p]:3}/{tot[p]:<4} ({frac:4.0%}){gate}")
 EOJ
+# The snapshot above is one request per board at one moment. For a platform on
+# a reduced cadence the sweeps keep their own record of when each board was
+# last read IN FULL, which is both current and the question that matters: a
+# challenged Workday board raises no error on a partial read. See reads.py.
+echo "  paced platforms, from the sweeps themselves:"
+python3 reads.py || echo "  !! reads.py failed"
 echo
 echo "---- 7b. platforms deliberately paused or paced ----"
 # A pause is the one suppression that looks exactly like breakage from the

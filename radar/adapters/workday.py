@@ -289,6 +289,11 @@ class _TooBig(Exception):
 WD_READS = []
 _WD_READ_LOCK = threading.Lock()
 
+# How many keyword terms each tenant answered, as name -> (answered, asked).
+# A tenant raises no error when ANY term gets through, so without this a board
+# read on 2 of its 13 terms is indistinguishable from one read on all of them.
+WD_TERMS = {}
+
 # Queries that hit WD_MAX_PAGES with rows still unread. Silent truncation is the
 # bug being fixed here, so hitting the new ceiling is recorded and surfaced in
 # the run footer instead of being swallowed a second time.
@@ -376,7 +381,7 @@ def _wd_keywords(api, applied, max_pages, shallow_by_choice,
     problem anyway - serialising measured WORSE than bursting, 50 refusals
     against 39 out of 52.
     """
-    out, seen, last = [], set(), None
+    out, seen, last, got = [], set(), None, 0
     for q in WD_QUERIES:
         try:
             rows = _wd_page(api, applied, q, max_pages, shallow_by_choice,
@@ -384,6 +389,7 @@ def _wd_keywords(api, applied, max_pages, shallow_by_choice,
         except Exception as e:
             last = e
             continue
+        got += 1
         for j in rows:
             if j["url"] not in seen:
                 seen.add(j["url"])
@@ -391,6 +397,8 @@ def _wd_keywords(api, applied, max_pages, shallow_by_choice,
     # Every term refused is a refused BOARD, and board_health has to see that
     # as an error rather than as an empty board - the two need opposite
     # remedies and "0 jobs" is the signature of a dead token.
+    with _WD_READ_LOCK:
+        WD_TERMS[name] = (got, len(WD_QUERIES))
     if not out and last is not None:
         raise last
     return out

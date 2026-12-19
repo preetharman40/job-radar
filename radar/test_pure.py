@@ -47,6 +47,7 @@ import floorcheck as fcheck                                        # noqa: E402
 import job_radar as jr                                             # noqa: E402
 import logq                                                        # noqa: E402
 import notify_send as ns                                           # noqa: E402
+import reads                                                       # noqa: E402
 
 # title_match consults VENDORS, which main() normally fills from targets.json.
 # Without this the vendor family never matches and a third of the title rules
@@ -6276,9 +6277,10 @@ class TestCadenceIsWiredUp(unittest.TestCase):
 
     def test_the_sweep_skips_a_paced_platform(self):
         self.assertIn("paced, pace_problems = paced_sources(tg)", self.jr_src)
+        # Behaviour is tested in TestRetryOfBoardsNotReadInFull; this pins
+        # that the skip is still counted for the footer.
         self.assertRegex(self.jr_src,
-                         r"if src in paced:\s*\n(\s*#.*\n)*\s*"
-                         r"pace_skipped\[src\] = len\(tg\.get\(src, \[\]\)\)")
+                         r"pace_skipped\[src\] = len\(toks\) - len\(again\)")
 
     def test_a_pause_outranks_a_cadence(self):
         """Both suppress, and a platform that is both must be reported as
@@ -6674,7 +6676,7 @@ class TestCeilingsClearTheirOwnWorstCase(unittest.TestCase):
             hours = (paced.get(src) or {}).get("hours")
             if not isinstance(hours, list) or not hours:
                 continue
-            polls = len(hours) * self.RUNS_PER_HOUR
+            polls = jr.polls_per_day(paced.get(src), self.RUNS_PER_HOUR)
             worst = self.worst_run(src) * polls
             self.assertGreaterEqual(
                 spec["ceiling_per_day"], worst,
@@ -7366,6 +7368,481 @@ class TestPendingDescriptions(unittest.TestCase):
                 workday.hydrate({"blob": "", "location": ""}, ("workday", "u"))
         finally:
             workday.req = was
+
+
+class TestRetryOfBoardsNotReadInFull(unittest.TestCase):
+    """Found 2026-12-19. The morning check said 13 of 59 Workday boards "did
+    NOT answer", from a snapshot 33 hours old, and the sweeps had no record of
+    their own. Over three days seven boards went 36 hours or more between
+    reads. And "no error" was not "read": a challenged tenant is silent when
+    any one of its 13 terms gets through.
+
+    So each sweep records full / part / refused per board, and in a
+    `retry_hours` hour only the boards not read in full are asked again.
+    """
+
+    T0 = "2026-12-19T17:07:00+00:00"
+
+    # ---- what counts as a full read ---------------------------------
+
+    def outcomes(self, wd_reads, terms=None, failed=()):
+        names = sorted({n for n, _, _ in wd_reads} | set(failed) |
+                       set(terms or {}))
+        return reads.workday_outcomes(names, wd_reads, terms or {},
+                                      set(failed))
+
+    def test_the_empty_query_read_is_full(self):
+        got = self.outcomes([("A", "full", "12 rows")])
+        self.assertEqual(got["A"][0], reads.FULL)
+
+    def test_an_error_is_refused_whatever_else_was_noted(self):
+        got = self.outcomes([("A", "keywords", "full read refused HTTP 429")],
+                            {"A": (0, 13)}, failed={"A"})
+        self.assertEqual(got["A"][0], reads.REFUSED)
+
+    def test_two_terms_of_thirteen_is_part_and_says_so(self):
+        got = self.outcomes([("A", "keywords", "full read refused HTTP 429")],
+                            {"A": (2, 13)})
+        self.assertEqual(got["A"][0], reads.PART)
+        self.assertIn("2 of 13", got["A"][1])
+
+    def test_all_terms_after_a_refused_full_read_is_still_part(self):
+        """The keyword read is a strict subset of the full one - UBC 29 jobs
+        against 123 - so thirteen answers are not the board."""
+        got = self.outcomes([("A", "keywords", "full read refused HTTP 429")],
+                            {"A": (13, 13)})
+        self.assertEqual(got["A"][0], reads.PART)
+
+    def test_a_board_too_big_to_page_is_full_on_every_term(self):
+        """PwC and CIBC are only ever read by keyword. Calling that PART
+        would retry them three times a day for nothing."""
+        why = "board too big to page (2000 rows)"
+        self.assertEqual(self.outcomes([("A", "keywords", why)],
+                                       {"A": (13, 13)})["A"][0], reads.FULL)
+        self.assertEqual(self.outcomes([("A", "keywords", why)],
+                                       {"A": (12, 13)})["A"][0], reads.PART)
+
+    def test_a_board_the_adapter_said_nothing_about_is_not_full(self):
+        got = reads.workday_outcomes(["A"], [], {}, set())
+        self.assertEqual(got["A"][0], reads.PART)
+
+    def test_the_last_note_on_a_tenant_wins(self):
+        got = self.outcomes([("A", "keywords", "full read refused HTTP 429"),
+                             ("A", "full", "3 rows")], {"A": (1, 13)})
+        self.assertEqual(got["A"][0], reads.FULL)
+
+    def test_a_plain_platform_answered_or_did_not(self):
+        got = reads.plain_outcomes(["A", "B"], {"B"})
+        self.assertEqual((got["A"][0], got["B"][0]),
+                         (reads.FULL, reads.REFUSED))
+
+    def test_the_keyword_read_counts_the_terms_that_answered(self):
+        W = adapters.platform("workday")
+        keep = W.req
+        W.WD_TERMS.clear()
+        W._WD_FACET_CACHE.clear()
+        n = {"i": 0}
+
+        def r(url, data=None, **kw):
+            q = (data or {}).get("searchText")
+            if q == "":
+                raise _Err(429)
+            n["i"] += 1
+            if n["i"] % 2:
+                raise _Err(429)
+            return {"total": 1, "jobPostings": [
+                {"title": "x", "externalPath": f"/job/T/{q}",
+                 "postedOn": "Posted Today", "locationsText": "Toronto, ON"}]}
+        try:
+            W.req = r
+            W.fetch_workday({"name": "T", "tenant": "t", "cluster": "wd3",
+                             "site": "s", "country_facet": "Country"})
+        finally:
+            W.req = keep
+            W.WD_READS.clear()
+        asked = len(W.WD_QUERIES)
+        self.assertEqual(W.WD_TERMS["T"], (asked // 2, asked))
+
+    def test_every_term_refused_still_leaves_a_count(self):
+        W = adapters.platform("workday")
+        keep = W.req
+        W.WD_TERMS.clear()
+
+        def r(url, data=None, **kw):
+            raise _Err(429)
+        try:
+            W.req = r
+            with self.assertRaises(Exception):
+                W.fetch_workday({"name": "T", "tenant": "t", "cluster": "wd3",
+                                 "site": "s", "country_facet": "Country"})
+        finally:
+            W.req = keep
+            W.WD_READS.clear()
+        self.assertEqual(W.WD_TERMS["T"], (0, len(W.WD_QUERIES)))
+
+    # ---- the record --------------------------------------------------
+
+    def db(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "t.sqlite3")
+        return path, sqlite3.connect(path)
+
+    def test_a_full_read_moves_all_three_times(self):
+        path, c = self.db()
+        reads.record(c, "workday", {"A": (reads.FULL, "9 rows")}, self.T0)
+        c.commit()
+        row = reads.load(path)["workday/A"]
+        self.assertEqual((row["last_try"], row["last_any"], row["last_full"]),
+                         (self.T0,) * 3)
+        self.assertEqual(row["platform"], "workday")
+
+    def test_a_part_read_leaves_the_last_full_read_where_it_was(self):
+        path, c = self.db()
+        later = "2026-12-19T21:07:00+00:00"
+        reads.record(c, "workday", {"A": (reads.FULL, "")}, self.T0)
+        reads.record(c, "workday", {"A": (reads.PART, "2 of 13 terms")}, later)
+        c.commit()
+        row = reads.load(path)["workday/A"]
+        self.assertEqual((row["last_try"], row["last_any"], row["last_full"]),
+                         (later, later, self.T0))
+        self.assertIn("2 of 13", row["detail"])
+
+    def test_a_refusal_moves_only_the_attempt(self):
+        path, c = self.db()
+        later = "2026-12-19T21:07:00+00:00"
+        reads.record(c, "workday", {"A": (reads.PART, "")}, self.T0)
+        reads.record(c, "workday", {"A": (reads.REFUSED, "")}, later)
+        c.commit()
+        row = reads.load(path)["workday/A"]
+        self.assertEqual((row["last_try"], row["last_any"], row["last_full"]),
+                         (later, self.T0, None))
+
+    def test_a_missing_database_is_nothing_known_not_a_crash(self):
+        self.assertEqual(reads.load("/nonexistent/x.sqlite3"), {})
+
+    # ---- who gets another try ----------------------------------------
+
+    NOW = datetime(2026, 12, 19, 19, 7, tzinfo=timezone.utc)
+
+    def row(self, tried, full=None):
+        return {"workday/A": {"last_try": tried, "last_full": full}}
+
+    def again(self, rows):
+        return reads.to_retry(rows, "workday", ["A"], self.NOW)
+
+    def test_a_board_read_in_full_last_time_is_left_alone(self):
+        self.assertEqual(self.again(self.row(self.T0, self.T0)), set())
+
+    def test_a_board_not_read_in_full_is_retried(self):
+        self.assertEqual(self.again(self.row(self.T0)), {"A"})
+
+    def test_an_old_full_read_does_not_excuse_a_newer_miss(self):
+        self.assertEqual(
+            self.again(self.row(self.T0, "2026-12-18T17:07:00+00:00")), {"A"})
+
+    def test_only_once_in_a_clock_hour(self):
+        """The daily lane runs at :07 and :37. Without this a retry hour is
+        two more attempts per board and the day's ceiling is wrong."""
+        self.assertEqual(self.again(self.row("2026-12-19T19:00:00+00:00")),
+                         set())
+        self.assertEqual(self.again(self.row("2026-12-19T18:59:59+00:00")),
+                         {"A"})
+
+    def test_a_board_never_recorded_is_not_retried(self):
+        self.assertEqual(self.again({}), set())
+        self.assertEqual(self.again({"workday/A": {"last_try": None,
+                                                   "last_full": None}}), set())
+
+    def test_an_unreadable_row_is_left_alone(self):
+        self.assertEqual(self.again(self.row("yesterday-ish")), set())
+
+    def test_the_platform_is_part_of_the_key(self):
+        rows = {"oracle/A": {"last_try": self.T0, "last_full": None}}
+        self.assertEqual(self.again(rows), set())
+
+    # ---- retry_hours in the config -----------------------------------
+
+    def at(self, hour):
+        return datetime(2026, 12, 19, hour, 7).astimezone()
+
+    def cfg(self, **spec):
+        return {"_cadence": {"workday": {"hours": [7, 11], **spec}}}
+
+    def test_in_a_retry_hour_the_platform_is_named(self):
+        tg = self.cfg(retry_hours=[9, 13])
+        self.assertEqual(jr.retry_sources(tg, self.at(9)), ({"workday"}, []))
+        self.assertEqual(jr.retry_sources(tg, self.at(10)), (set(), []))
+
+    def test_no_retry_hours_means_no_retries_and_no_complaint(self):
+        self.assertEqual(jr.retry_sources(self.cfg(), self.at(9)), (set(), []))
+        self.assertEqual(jr.retry_sources({}, self.at(9)), (set(), []))
+        self.assertEqual(jr.retry_sources({"_cadence": []}, self.at(9)),
+                         (set(), []))
+
+    def test_a_malformed_list_sends_nothing_and_complains(self):
+        """The opposite of how `hours` fails: slots are coverage and fail
+        toward polling, a retry is extra requests and must not go out on a
+        typo."""
+        for bad in ("9", [], [9, "13"], [24], [True], None, [-1]):
+            live, probs = jr.retry_sources(self.cfg(retry_hours=bad),
+                                           self.at(9))
+            self.assertEqual(live, set(), bad)
+            self.assertEqual(len(probs), 1, bad)
+            self.assertIn("NOT retrying", probs[0])
+
+    def test_a_retry_hour_is_one_attempt_and_a_slot_hour_is_two(self):
+        self.assertEqual(jr.polls_per_day({"hours": [7, 11, 15, 19]}), 8)
+        self.assertEqual(jr.polls_per_day(
+            {"hours": [7, 11, 15, 19], "retry_hours": [9, 13, 17]}), 11)
+        self.assertEqual(jr.polls_per_day({"hours": [7]}, 3), 3)
+        for none in ({}, {"hours": []}, {"hours": "7"}, None, "x"):
+            self.assertIsNone(jr.polls_per_day(none))
+        self.assertEqual(jr.polls_per_day({"hours": [7], "retry_hours": "9"}),
+                         2)
+
+    def test_the_live_day_ceiling_counts_the_retries(self):
+        with open(jr.TARGETS) as fh:
+            tg = json.load(fh)
+        polls = jr.polls_per_day(tg["_cadence"]["workday"])
+        self.assertEqual(tg["_accepted"]["workday"]["ceiling_per_day"],
+                         len(tg["workday"]) * polls)
+
+    def test_prose_keys_are_not_platforms(self):
+        tg = {"_cadence": {"_note": "words", "workday": {"hours": [7]}}}
+        self.assertEqual(jr.retry_sources(tg, self.at(9)), (set(), []))
+
+    def test_the_live_config_retries_between_its_slots(self):
+        with open(jr.TARGETS) as fh:
+            tg = json.load(fh)
+        spec = tg["_cadence"]["workday"]
+        self.assertEqual(jr.retry_sources(tg, self.at(9))[1], [])
+        self.assertTrue(spec["retry_hours"])
+        self.assertFalse(set(spec["retry_hours"]) & set(spec["hours"]),
+                         "a retry hour that is also a slot does nothing")
+
+    # ---- the sweep ---------------------------------------------------
+
+    def sweep(self, d, hours, retry_hours, fetch, *extra):
+        """One run of main() against a paced fake platform with boards A, B
+        and C. -> (stdout, [boards fetched])."""
+        tpath = os.path.join(d, "targets.json")
+        cad = {"hours": hours}
+        if retry_hours is not None:
+            cad["retry_hours"] = retry_hours
+        with open(tpath, "w") as fh:
+            json.dump({"fake": ["A", "B", "C"], "devops_vendors": [],
+                       "_cadence": {"fake": cad}}, fh)
+        asked = []
+
+        def f(tok):
+            asked.append(tok)
+            return fetch(tok)
+        keep = (jr.DB, jr.TARGETS, sys.argv)
+        adapters.ADAPTERS["fake"] = f
+        try:
+            jr.DB, jr.TARGETS = os.path.join(d, "t.sqlite3"), tpath
+            sys.argv = ["job_radar.py", "--targets", tpath,
+                        "--min-score", "0", *extra]
+            with contextlib.redirect_stdout(io.StringIO()) as buf, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                jr.main()
+        finally:
+            adapters.ADAPTERS.pop("fake", None)
+            jr.DB, jr.TARGETS, sys.argv = keep
+        return buf.getvalue(), sorted(asked)
+
+    @staticmethod
+    def b_refuses(tok):
+        if tok == "B":
+            raise RuntimeError("HTTP Error 429")
+        return []
+
+    @staticmethod
+    def job(tok):
+        return [fc.job("fake", "Acme", "DevOps Engineer", "Toronto, ON",
+                       f"https://x/{tok}", age=1)] if tok == "B" else []
+
+    def age(self, d, hours=2):
+        """Push every recorded time back, as if the last sweep was earlier."""
+        c = sqlite3.connect(os.path.join(d, "t.sqlite3"))
+        for col in ("last_try", "last_any", "last_full"):
+            for board, v in c.execute(
+                    f"SELECT board, {col} FROM board_reads").fetchall():
+                if v:
+                    new = (datetime.fromisoformat(v)
+                           - timedelta(hours=hours)).isoformat()
+                    c.execute(f"UPDATE board_reads SET {col}=? WHERE board=?",
+                              (new, board))
+        c.commit()
+        c.close()
+
+    def rows(self, d):
+        return reads.load(os.path.join(d, "t.sqlite3"))
+
+    def hours(self):
+        h = datetime.now().astimezone().hour
+        return h, (h + 5) % 24
+
+    def test_a_slot_poll_records_what_each_board_gave(self):
+        d = tempfile.mkdtemp()
+        now, _ = self.hours()
+        _, asked = self.sweep(d, [now], None, self.b_refuses)
+        self.assertEqual(asked, ["A", "B", "C"])
+        r = self.rows(d)
+        self.assertEqual(set(r), {"fake/A", "fake/B", "fake/C"})
+        self.assertEqual(r["fake/A"]["last_full"], r["fake/A"]["last_try"])
+        self.assertIsNone(r["fake/B"]["last_full"])
+        self.assertIsNone(r["fake/B"]["last_any"])
+        self.assertTrue(r["fake/B"]["last_try"])
+
+    def test_a_retry_hour_asks_only_the_board_that_was_refused(self):
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        out, asked = self.sweep(d, [other], [now], self.job)
+        self.assertEqual(asked, ["B"])
+        self.assertIn("Retried", out)
+        self.assertIn("fake: 1 boards — 1 now read in full, 0 in part, "
+                      "0 refused again", out)
+        # the two that were not asked are still reported as skipped
+        self.assertIn("fake: 2 boards, polls at", out)
+        r = self.rows(d)
+        self.assertEqual(r["fake/B"]["last_full"], r["fake/B"]["last_try"])
+        # and the posting it carried went through the normal pipeline
+        c = sqlite3.connect(os.path.join(d, "t.sqlite3"))
+        self.assertEqual(c.execute("SELECT url FROM seen").fetchall(),
+                         [("https://x/B",)])
+
+    def test_the_second_run_of_a_retry_hour_does_not_ask_again(self):
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        _, first = self.sweep(d, [other], [now], self.b_refuses)
+        out, second = self.sweep(d, [other], [now], self.b_refuses)
+        self.assertEqual((first, second), (["B"], []))
+        self.assertNotIn("Retried", out)
+        self.assertIn("fake: 3 boards, polls at", out)
+
+    def test_a_board_refused_again_is_counted_and_stays_on_the_list(self):
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        out, _ = self.sweep(d, [other], [now], self.b_refuses)
+        self.assertIn("0 now read in full, 0 in part, 1 refused again", out)
+        self.age(d)
+        _, asked = self.sweep(d, [other], [now], self.b_refuses)
+        self.assertEqual(asked, ["B"])
+
+    def test_outside_a_retry_hour_a_paced_platform_is_not_touched(self):
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        for retry in (None, [other]):
+            out, asked = self.sweep(d, [other], retry, self.job)
+            self.assertEqual(asked, [])
+            self.assertIn("fake: 3 boards, polls at", out)
+
+    def test_a_reporting_run_neither_records_nor_retries(self):
+        """--all and --no-claim file nothing, so a board they read has not
+        had its postings handled and must not be marked as read."""
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        for flag in ("--no-claim", "--all"):
+            _, asked = self.sweep(d, [now], None, self.b_refuses, flag)
+            self.assertEqual(asked, ["A", "B", "C"])
+            self.assertEqual(self.rows(d), {}, flag)
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        before = self.rows(d)
+        for flag in ("--no-claim", "--all"):
+            _, asked = self.sweep(d, [other], [now], self.job, flag)
+            self.assertEqual(asked, [], flag)
+        self.assertEqual(self.rows(d), before)
+
+    def test_a_malformed_retry_list_is_said_in_the_footer(self):
+        d = tempfile.mkdtemp()
+        now, other = self.hours()
+        self.sweep(d, [now], None, self.b_refuses)
+        self.age(d)
+        out, asked = self.sweep(d, [other], "nine", self.job)
+        self.assertEqual(asked, [])
+        self.assertIn("`retry_hours` is malformed", out)
+
+    def test_an_unpaced_platform_is_not_recorded(self):
+        d = tempfile.mkdtemp()
+        tpath = os.path.join(d, "targets.json")
+        with open(tpath, "w") as fh:
+            json.dump({"fake": ["A"], "devops_vendors": []}, fh)
+        keep = (jr.DB, jr.TARGETS, sys.argv)
+        adapters.ADAPTERS["fake"] = lambda tok: []
+        try:
+            jr.DB, jr.TARGETS = os.path.join(d, "t.sqlite3"), tpath
+            sys.argv = ["job_radar.py", "--targets", tpath]
+            with contextlib.redirect_stdout(io.StringIO()):
+                jr.main()
+        finally:
+            adapters.ADAPTERS.pop("fake", None)
+            jr.DB, jr.TARGETS, sys.argv = keep
+        self.assertEqual(self.rows(d), {})
+
+    # ---- the morning check -------------------------------------------
+
+    RN = datetime(2026, 12, 19, 22, 0, tzinfo=timezone.utc)
+
+    def test_the_report_names_boards_with_no_full_read_in_a_day(self):
+        rows = {
+            "workday/A": {"last_full": "2026-12-19T21:00:00+00:00",
+                          "last_any": "2026-12-19T21:00:00+00:00"},
+            "workday/B": {"last_full": "2026-12-18T09:00:00+00:00",
+                          "last_any": "2026-12-19T17:00:00+00:00"},
+            "workday/C": {"last_full": None,
+                          "last_any": "2026-12-19T21:30:00+00:00"},
+        }
+        L = reads.report(rows, {"workday": ["A", "B", "C", "D"]}, self.RN)
+        text = "\n".join(L)
+        self.assertIn("workday: 1 of 4 boards read in full in the last 24h",
+                      text)
+        late = [l.split()[0] for l in L[2:]]
+        # never-read first, then the oldest full read
+        self.assertEqual(late, ["C", "D", "B"])
+        self.assertRegex(text, r"B\s+in full\s+37h ago\s+in part\s+5h ago")
+        self.assertRegex(text, r"C\s+in full\s+never\s+in part\s+<1h ago")
+        self.assertRegex(text, r"D\s+in full\s+never\s+in part\s+never")
+        self.assertNotRegex(text, r"\n\s+A\s")
+
+    def test_a_board_at_exactly_a_day_is_not_late(self):
+        rows = {"workday/A": {"last_full": "2026-12-18T22:00:00+00:00",
+                              "last_any": None}}
+        L = reads.report(rows, {"workday": ["A"]}, self.RN)
+        self.assertEqual(len(L), 1)
+        self.assertIn("1 of 1", L[0])
+
+    def test_nothing_recorded_yet_is_said_plainly(self):
+        L = reads.report({}, {"workday": ["A", "B"]}, self.RN)
+        self.assertEqual(len(L), 1)
+        self.assertIn("no sweep has recorded a read yet (2 boards)", L[0])
+
+    def test_the_snapshot_line_says_how_old_it_is(self):
+        import selftest
+        now = datetime(2026, 12, 19, 22, 0, tzinfo=timezone.utc)
+        s = selftest.snapshot_age("2026-12-18T12:53:09+00:00", now)
+        self.assertIn("taken 33h ago", s)
+        self.assertTrue(s.endswith("STALE"))
+        fresh = selftest.snapshot_age("2026-12-19T12:53:09+00:00", now)
+        self.assertIn("taken 9h ago", fresh)
+        self.assertNotIn("STALE", fresh)
+        self.assertEqual(selftest.snapshot_age(None, now), "never taken")
+        self.assertIn("unreadable", selftest.snapshot_age("soon", now))
+
+    def test_the_morning_check_prints_both(self):
+        with open(os.path.join(HERE, "morning_check.sh")) as fh:
+            src = fh.read()
+        self.assertIn("selftest.snapshot_age(taken)", src)
+        self.assertIn("python3 reads.py", src)
 
 
 if __name__ == "__main__":

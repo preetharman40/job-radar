@@ -4312,3 +4312,77 @@ that way. A posting whose description would not load is not remembered, so
 the next sweep asks again. The footer reports all three: "not open to Canada",
 "description unread" and "already checked". Without the memory the same 36
 descriptions would be fetched on every sweep, 180 times a day.
+
+## Workday: a retry between slots, and a record of what was read (2026-12-19)
+
+The morning check said "13 of 59 Workday boards did NOT answer". Looking into
+it found two separate faults in how that was known at all.
+
+**The line was old.** It comes from `board_health`, which makes one request
+per board at 06:50 on weekdays. Read on a Saturday afternoon it was Friday
+morning's answer, 33 hours old, with nothing to say so. All 13 boards had been
+polled many times since.
+
+**"Answered" was the wrong question.** A tenant behind Cloudflare's challenge
+is read by 13 keyword terms when its full read is refused, and it reports an
+error only when every one of them fails. So a board can go days on a fraction
+of its postings and never appear in any list of failures. At 11:07 on the 19th
+only 5 boards errored, and 39 of 59 had fallen back to keywords.
+
+The sweeps kept no record of their own. Rebuilt from three days of logs, 48 of
+59 boards had been refused outright at least once, and seven had gone 36 hours
+or more between reads: Manulife, TD Bank, Canadian Tire, Telus Health, Alberta
+Motor Association, McGill and ENMAX. The limit for a posting reaching the mail
+digest is a day.
+
+### What changed
+
+`reads.py` and the `board_reads` table. Every sweep that polls a paced
+platform writes, per board, one of three outcomes:
+
+| outcome | meaning |
+|---|---|
+| full | the whole Canadian board in one empty query, or, for a board too big to page (PwC, CIBC), every keyword term answered |
+| part | the full read was refused and some terms got through |
+| refused | every request refused |
+
+A refused full read that then gets all 13 terms is still *part*: the keyword
+read is a strict subset of the full one (UBC, 29 jobs against 123). The adapter
+now counts answered terms in `WD_TERMS` so the difference is visible.
+
+The outcome is written in the same transaction as the claims in `seen`. "Read
+in full" has to mean the postings were filed; a run that reads a board and
+then rolls back must not excuse it from a retry. For the same reason `--all`,
+`--no-claim` and `--seed` neither write the record nor act on it.
+
+`retry_hours` in `_cadence`. Workday is polled at 07, 11, 15 and 19. At 09, 13
+and 17 it is still skipped, except for boards whose **last attempt was not a
+full read**, which get one more try. Three decisions in that:
+
+- **Only the boards that need it.** Adding the same hours to `hours` would
+  have asked all 59 again, including the 11 that have never been refused.
+- **Midway between slots.** The challenge comes in waves: the two runs of a
+  slot hour, 30 minutes apart, fail together (39 and 40 refused; 0 and 1).
+  A retry at :37 of the same hour already exists and buys little.
+- **Once per clock hour**, though the lane runs twice in it. That keeps the
+  cost fixed at one attempt, which is what the refusal ceiling is sized from:
+  59 boards x (8 polls + 3 retries) = 649 lines in a fully refused day, up
+  from 472. `job_radar.polls_per_day` is the one place that arithmetic lives;
+  selftest and the tests both call it.
+
+A malformed `retry_hours` sends **no** retries and says so in the footer. That
+is the opposite of how a malformed `hours` fails, deliberately: the slots are
+the coverage and fail toward polling; a retry is extra requests and must not
+go out on a typo.
+
+The morning check now gives the health snapshot its age ("taken 33h ago, Fri
+06:53 - STALE") and, under it, prints from `board_reads` how many boards were
+read in full in the last 24 hours and names the ones that were not.
+
+### What it does not do
+
+It does not get past the challenge, and nothing here tries to. A board that
+Cloudflare refuses on every request is refused three more times a day. The
+gain is for the common case, where a board is refused in one wave and answers
+in the next. Nights are unchanged: no lane runs between 19:37 and 07:07, so a
+board refused at 19:00 still waits twelve hours.

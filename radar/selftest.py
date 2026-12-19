@@ -575,7 +575,8 @@ def _db():
 def _tables():
     want = {"seen", "live", "sweeps", "dismissed", "tracked_live",
             "board_health", "mail_seen", "mail_role", "employer_board",
-            "nearmiss", "nearmiss_loc", "pending_jd", "abroad_no"}
+            "nearmiss", "nearmiss_loc", "pending_jd", "abroad_no",
+            "board_reads"}
     c = sqlite3.connect(f"file:{os.path.join(HERE, 'seen.sqlite3')}?mode=ro",
                         uri=True)
     have = {r[0] for r in c.execute(
@@ -728,9 +729,8 @@ def _accepted():
             problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
                             f"is over twice the {worst_run} of a fully refused "
                             f"run, so no run can ever breach it")
-        hours = ((t.get(jr.PACE_KEY) or {}).get(src) or {}).get("hours")
-        polls = (len(hours) * RUNS_PER_HOUR
-                 if isinstance(hours, list) and hours else None)
+        polls = jr.polls_per_day((t.get(jr.PACE_KEY) or {}).get(src),
+                                 RUNS_PER_HOUR)
         worst_day = worst_run * polls if polls else 0
         if worst_day and spec["ceiling_per_day"] < worst_day:
             problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
@@ -842,6 +842,24 @@ def _dark():
     return dark_verdict(rows)
 
 
+def snapshot_age(taken, now=None):
+    """'taken 33h ago, Fri 06:53' for morning_check's coverage line.
+
+    board_health runs on weekday mornings only, so its snapshot is up to
+    three days old by Monday and was being read as the present."""
+    if not taken:
+        return "never taken"
+    try:
+        when = datetime.fromisoformat(taken.replace("Z", "+00:00"))
+    except ValueError:
+        return f"taken at an unreadable time: {taken!r}"
+    now = now or datetime.now(timezone.utc)
+    hours = (now - when).total_seconds() / 3600
+    local = when.astimezone().strftime("%a %H:%M")
+    age = f"{hours:.0f}h ago" if hours >= 1 else "under an hour ago"
+    return f"taken {age}, {local}" + (" - STALE" if hours > 24 else "")
+
+
 @check(3, "any platform cadence is well-formed and leaves coverage")
 def _cadence():
     """A reduced cadence is a deliberate suppression too, so same contract.
@@ -862,6 +880,9 @@ def _cadence():
     import job_radar as jr
     t = json.load(open(os.path.join(HERE, "targets.json")))
     _, problems = jr.paced_sources(t)
+    # A malformed retry_hours sends no retries, so the config would promise
+    # a second chance that never happens.
+    problems = problems + jr.retry_sources(t)[1]
     raw = t.get(jr.PACE_KEY) or {}
     paced = {k: v for k, v in raw.items() if not k.startswith("_")}
     for src, spec in sorted(paced.items()):
