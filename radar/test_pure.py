@@ -6676,6 +6676,28 @@ class TestPendingDescriptions(unittest.TestCase):
         self.assertEqual(self.asked, [], "a held job must not bypass _cadence")
         self.assertEqual(self._state(), (0, 1))
 
+    def test_a_broken_held_record_is_skipped_not_fatal(self):
+        """2026-12-18: a hand-queued row with no `bucket` raised KeyError in
+        the geo filter and the whole sweep died with it."""
+        self._sweep([self._job()], self._http(429))
+        self._sweep([self._job(url="https://x/2")], self._http(429))
+        self._age(30, 5)
+        (p,), = self._sql("SELECT payload FROM pending_jd WHERE url='https://x/1'")
+        j = json.loads(p)
+        for k in ("bucket", "provinces", "arrangement"):
+            j.pop(k, None)
+        self._sql("UPDATE pending_jd SET payload=? WHERE url='https://x/1'",
+                  json.dumps(j))
+        self._sql("UPDATE pending_jd SET payload='{not json' "
+                  "WHERE url='https://x/2'")
+        out = self._sweep([], None)
+        # the one missing only derived fields is rebuilt and filed
+        self.assertEqual([x["url"] for x in self.pushed], ["https://x/1"])
+        # the unreadable one is named, left queued, and nothing crashed
+        self.assertIn("unreadable record", out)
+        self.assertIn("https://x/2", out)
+        self.assertEqual(self._state(), (1, 1))
+
     def test_the_fast_lane_does_not_revive(self):
         self._sweep([self._job()], self._http(429))
         self.asked.clear()

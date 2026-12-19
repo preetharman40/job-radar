@@ -1904,7 +1904,25 @@ def main():
                   and row["platform"] not in paced):
                 # Only the full sweep revives, and only when the platform is
                 # due: a held posting must not become a way round _cadence.
-                j = pending.revive(row, started)
+                # A stored record is data, and data can be wrong: a row
+                # queued by hand on 2026-12-18 had no `bucket`, and the
+                # KeyError it raised further down took the whole 19:07 sweep
+                # with it. So a record that cannot be rebuilt is skipped and
+                # said so - it stays queued, where pending.py and selftest
+                # will flag it - and the location fields are derived again
+                # here rather than trusted from the record.
+                try:
+                    j = pending.revive(row, started)
+                    for k in ("title", "company", "location", "blob", "hyd"):
+                        j[k]
+                    j.setdefault("offices", [])
+                    j["bucket"], j["geo_keep"] = classify_location(j["location"])
+                    j["provinces"] = sorted(provinces_of(j["location"]))
+                    j["arrangement"] = arrangement(j["location"], j["blob"])
+                except Exception as e:
+                    print(f">> held posting has an unreadable record, skipped "
+                          f"({type(e).__name__}: {e}): {url}")
+                    continue
                 tier, fam = title_match(j["title"], j["company"])
                 if not tier or fam not in fams \
                         or level_of(j["title"]) not in levels:
