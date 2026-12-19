@@ -4757,6 +4757,8 @@ class TestScopedCompanyAndRemoteAbroad(unittest.TestCase):
             "Remote within the US or Canada",
             "You must be based in Canada or willing to relocate",
             "Remote (Canada)", "Canada-based engineers welcome",
+            "Capital. Location: US or Canada The role, in a nutshell:",
+            "Locations: Remote, United States / Canada",
         ):
             self.assertTrue(jr.CANADA_ELIGIBLE.search(t), t)
 
@@ -4773,6 +4775,8 @@ class TestScopedCompanyAndRemoteAbroad(unittest.TestCase):
             "Edmonton, Canada, facility",
             "Our customers across Canada rely on us.",
             "Remote within the United States only.",
+            "Location: Houston, TX. We also serve customers in Canada",
+            "Location: Remote (US). Our allocation: Canada",
         ):
             self.assertFalse(jr.CANADA_ELIGIBLE.search(t), t)
 
@@ -4845,13 +4849,90 @@ class TestScopedCompanyAndRemoteAbroad(unittest.TestCase):
         self._sweep([self._job()],
                     urllib.error.HTTPError("u", 429, "", {}, io.BytesIO(b"")))
         self.assertEqual(self.pushed, [])
-        self.assertEqual((self._count("seen"), self._count("pending_jd")),
-                         (0, 0))
+        self.assertEqual((self._count("seen"), self._count("pending_jd"),
+                          self._count("abroad_no")), (0, 0, 0))
+        out = self._sweep([self._job()], urllib.error.HTTPError(
+            "u", 429, "", {}, io.BytesIO(b"")))
+        self.assertEqual(self.asked, ["https://x/1"])      # asked again
+        self.assertIn("1 remote abroad, description unread", out)
+        self.assertNotIn("not open to Canada", out)
+        self.assertNotIn("Locations", out)        # not the other geo counter
 
-    def test_without_the_mark_a_us_posting_is_dropped_unread_as_before(self):
-        out = self._sweep([self._job(abroad=False)], self.JD_YES)
-        self.assertEqual((self.pushed, self.asked), ([], []))
-        self.assertNotIn("remote abroad", out)
+    def test_any_board_us_remote_posting_is_read_without_a_mark(self):
+        """Widened 2026-12-19: 37 such postings across every board, one of
+        them (Chainguard, "Location: US or Canada") open to Canada."""
+        for loc in ("Remote - Boulder, CO, United States",
+                    "United States - Remote", "Remote; Remote United States"):
+            self.pushed.clear()
+            if os.path.exists(self.db):
+                os.remove(self.db)
+            self._sweep([self._job(abroad=False, loc=loc)],
+                        "Location: US or Canada. Kubernetes, Terraform, AWS.")
+            self.assertEqual([j["bucket"] for j in self.pushed], ["NA-REMOTE"],
+                             loc)
+
+    def test_what_is_still_dropped_unread(self):
+        """Onsite US, remote in another country, and remote with no country:
+        the last was measured (18 read, none open to Canada)."""
+        for loc in ("Boulder, CO, United States", "Remote - Germany",
+                    "Remote", "UK - Remote"):
+            out = self._sweep([self._job(abroad=False, loc=loc)], self.JD_YES)
+            self.assertEqual((self.pushed, self.asked), ([], []), loc)
+            self.assertNotIn("remote abroad", out)
+
+    def test_a_no_is_remembered_and_not_fetched_again(self):
+        self._sweep([self._job()], self.JD_NO)
+        self.assertEqual(self._count("abroad_no"), 1)
+        self.assertEqual(self._count("seen"), 0)     # never shown: not `seen`
+        out = self._sweep([self._job()], self.JD_YES)
+        self.assertEqual((self.asked, self.pushed), ([], []))
+        self.assertIn("1 remote abroad, already checked", out)
+        self.assertNotIn("not open to Canada", out)
+
+    def test_a_remembered_no_does_not_hide_a_posting_refiled_in_canada(self):
+        self._sweep([self._job()], self.JD_NO)
+        other = self._job()
+        other["url"] = "https://x/2"          # keeps the known-check active
+        self._sweep([self._job(loc="Remote - Toronto, ON, Canada"), other],
+                    self.JD_NO)
+        self.assertEqual([(j["url"], j["bucket"]) for j in self.pushed],
+                         [("https://x/1", "CA")])
+
+    def test_a_remembered_no_is_asked_again_after_the_recheck_window(self):
+        self._sweep([self._job()], self.JD_NO)
+        old = (datetime.now(timezone.utc)
+               - timedelta(days=jr.ABROAD_RECHECK_DAYS + 1)).isoformat()
+        c = sqlite3.connect(self.db)
+        c.execute("UPDATE abroad_no SET decided=?", (old,))
+        c.commit()
+        c.close()
+        self._sweep([self._job()], self.JD_YES)      # the posting was edited
+        self.assertEqual(len(self.pushed), 1)
+
+    def test_decided_abroad_honours_the_window_and_survives_no_database(self):
+        keep = jr.DB
+        try:
+            jr.DB = os.path.join(self.d, "missing.sqlite3")
+            self.assertEqual(jr.decided_abroad(), set())
+            jr.DB = self.db
+            c = jr.db()
+            now = datetime.now(timezone.utc)
+            for u, days in (("in", jr.ABROAD_RECHECK_DAYS - 1),
+                            ("out", jr.ABROAD_RECHECK_DAYS + 1)):
+                c.execute("INSERT INTO abroad_no VALUES(?,?,?,?)", (
+                    u, "t", "c",
+                    (now - timedelta(days=days)).isoformat(timespec="seconds")))
+            c.commit()
+            c.close()
+            self.assertEqual(jr.decided_abroad(), {"in"})
+        finally:
+            jr.DB = keep
+
+    def test_a_reporting_run_remembers_nothing(self):
+        out = self._sweep([self._job()], self.JD_NO,
+                          extra=("--all", "--no-claim"))
+        self.assertIn("1 remote abroad, not open to Canada", out)
+        self.assertEqual(self._count("abroad_no"), 0)
 
     def test_a_sweep_that_does_not_want_na_remote_does_not_read_them(self):
         self._sweep([self._job()], self.JD_YES, extra=("--bucket", "CA"))

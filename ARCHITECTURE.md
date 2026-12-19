@@ -4276,8 +4276,39 @@ are a P.Eng. licence, site assignments in Canada and a service region. A bare
 "Canada" therefore proves nothing; the pattern wants a statement about where
 the person may live or be authorised to work.
 
-This applies only to postings an adapter marks, and today only a scoped
-SmartRecruiters company does. Every other platform still drops a US remote
-posting on its location. Widening it means reading the description of every
-US remote posting that passes the title rules, which is a cost and a
-false-positive question that has not been measured.
+At first this applied only to postings an adapter marked. It was then measured
+across every board and widened; see the next section.
+
+## US remote postings on every board (2026-12-19)
+
+One read of all boards, 56,449 postings, counted what the location rule drops
+unread:
+
+| dropped on location | all titles | past title, level and age |
+|---|---|---|
+| remote, US address | 2,740 | 37 |
+| remote, no country ("Remote") | 1,412 | 18 |
+| remote, another foreign country | 1,515 | 58 (not read) |
+
+The 37 and the 18 were read. One was open to Canada: Chainguard's Senior
+Software Engineer, Developer Platform, "Location: US or Canada", which would
+score 22. CircleCI's "our team works across North America" describes the team
+and was rightly rejected. None of the 18 with no country qualified.
+
+So any posting that classifies `US-ONLY` and says remote in its location now
+takes the same path as an adapter-marked one: through pass 1 provisionally,
+decided on its description. Postings naming no country, and remote postings in
+other foreign countries, are still dropped unread.
+
+`CANADA_ELIGIBLE` gained the labelled form `Location: … Canada`, bounded to 40
+characters with no sentence break, because the first version missed the one
+real match.
+
+**Verdicts are remembered.** A posting found not open to Canada is written to
+`abroad_no` and not fetched again for `ABROAD_RECHECK_DAYS` (14), after which
+it is asked once more in case it was edited. It is deliberately not `seen`:
+that table means the radar showed the posting, and the mail lane reports it
+that way. A posting whose description would not load is not remembered, so
+the next sweep asks again. The footer reports all three: "not open to Canada",
+"description unread" and "already checked". Without the memory the same 36
+descriptions would be fetched on every sweep, 180 times a day.

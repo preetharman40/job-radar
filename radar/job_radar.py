@@ -34,7 +34,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "seen.sqlite3")
@@ -71,7 +71,7 @@ __all__ = [
     "title_match", "level_of", "classify_location", "provinces_of",
     "near_miss", "near_miss_location",
     "arrangement", "canadian_option", "score", "band_of",
-    "CANADA_ELIGIBLE", "scoped",
+    "CANADA_ELIGIBLE", "scoped", "decided_abroad", "ABROAD_RECHECK_DAYS",
     # per-posting checks that need the classifier
     "offshore_marker", "office_mismatch",
     # pipeline
@@ -590,7 +590,15 @@ CANADA_ELIGIBLE = re.compile(
     r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
     r"|anywhere\s+in\s+(?:north\s+america|canada"
     r"|the\s+(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*canada)"
-    r"|canada[\s-]+(?:based|remote)|remote[\s,(/-]+canada", re.I)
+    r"|canada[\s-]+(?:based|remote)|remote[\s,(/-]+canada"
+    # "Location: US or Canada" - a labelled line in the description itself.
+    # Chainguard's wording, and the one real match the first version missed
+    # when all boards were measured on 2026-12-19.
+    r"|\blocations?\s*:\s*[^.;:]{0,40}?\bcanada\b", re.I)
+
+# A verdict that a remote posting filed abroad is NOT open to Canada is kept
+# this long and then asked again, in case the posting was edited.
+ABROAD_RECHECK_DAYS = 14
 
 
 def scoped(src, tok, tg):
@@ -1656,6 +1664,12 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS live("
               "url TEXT PRIMARY KEY, last_seen TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS sweeps(ts TEXT)")
+    # Remote postings filed abroad whose description was read and does not
+    # open the role to Canada. Not `seen`: that table means "the radar showed
+    # you this", and the mail lane says so to your face. This one only stops
+    # the same description being fetched again on every sweep.
+    c.execute("CREATE TABLE IF NOT EXISTS abroad_no("
+              "url TEXT PRIMARY KEY, title TEXT, company TEXT, decided TEXT)")
     # Jobs the user deleted from the tracker. Without this the next sweep just
     # re-adds them, because dedupe only looks at URLs currently in the file.
     c.execute("CREATE TABLE IF NOT EXISTS dismissed("
@@ -1701,6 +1715,25 @@ def claimed_urls():
     except sqlite3.Error as e:
         print(f">> could not read `seen` ({e}); hydrating the whole shortlist",
               file=sys.stderr)
+        return set()
+    finally:
+        c.close()
+
+
+def decided_abroad(now=None):
+    """URLs already read and found not open to Canada, still within the
+    recheck window. Same contract as claimed_urls(): read-only, and any
+    failure returns the empty set, which costs requests and nothing else."""
+    now = now or datetime.now(timezone.utc)
+    cut = (now - timedelta(days=ABROAD_RECHECK_DAYS)).isoformat(timespec="seconds")
+    try:
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error:
+        return set()
+    try:
+        return {u for (u,) in c.execute(
+            "SELECT url FROM abroad_no WHERE decided >= ?", (cut,))}
+    except sqlite3.Error:
         return set()
     finally:
         c.close()
@@ -1838,7 +1871,16 @@ def main():
         # location says where the requisition lives, and whether someone in
         # Canada may take it is in the description. It goes through to pass 2
         # and is decided there. Only if the sweep wants NA-REMOTE at all.
-        abroad = (j.get("remote_abroad") and "NA-REMOTE" in buckets
+        #
+        # Two ways in: an adapter marked it (a scoped company's remote read),
+        # or any board lists it as remote under a US address. Measured across
+        # every board on 2026-12-19: 2,740 such postings, 37 past the title,
+        # level and age rules below, one of them open to Canada. Remote
+        # postings in other foreign countries and ones naming no country are
+        # NOT included: 18 of the latter were read and none qualified.
+        abroad = ((j.get("remote_abroad")
+                   or (bucket == "US-ONLY" and REMOTE_RE.search(j["location"])))
+                  and "NA-REMOTE" in buckets
                   and not (keep and bucket in buckets))
         if not abroad and (not keep or bucket not in buckets):
             # The location log is the mirror of the title log below, and it is
@@ -1932,6 +1974,16 @@ def main():
             shortlist = [j for j in shortlist if j["url"] not in claimed]
             recurring = before_seen - len(shortlist)
 
+    # A remote-abroad posting already read and found closed to Canada is not
+    # fetched again until the recheck window passes.
+    abroad_known = 0
+    if any(j.get("geo_pending") for j in shortlist):
+        known = decided_abroad()
+        before_known = len(shortlist)
+        shortlist = [j for j in shortlist
+                     if not (j.get("geo_pending") and j["url"] in known)]
+        abroad_known = before_known - len(shortlist)
+
     # Postings held because their description would not load (pending.py).
     # Reporting runs keep out of it: they claim nothing, so they must not
     # hold anything either.
@@ -1997,10 +2049,11 @@ def main():
         let_go |= gone
 
     # Remote postings filed abroad, now that the description is in hand. Open
-    # to Canada -> NA-REMOTE. Not -> dropped by the re-check below, and counted.
-    # One whose description would not load has nothing to match and lands in
-    # the same branch; it is dropped unclaimed, so the next sweep asks again.
-    abroad_no = 0
+    # to Canada -> NA-REMOTE. Not -> dropped by the re-check below, counted,
+    # and remembered so it is not fetched again tomorrow. One whose
+    # description would not load is neither: nothing was read, so nothing is
+    # remembered and the next sweep asks again.
+    abroad_no, abroad_unread = [], 0
     for j in shortlist:
         if not j.pop("geo_pending", False):
             continue
@@ -2009,7 +2062,10 @@ def main():
             j["arrangement"] = j.get("arrangement") or "remote"
         else:
             j["geo_keep"] = False
-            abroad_no += 1
+            if j.get("no_jd"):
+                abroad_unread += 1
+            else:
+                abroad_no.append(j)
 
     # Rows that arrived as "N Locations" only have a real location after hydrate,
     # so the geography filter is re-applied to the corrected value. Everything
@@ -2019,7 +2075,7 @@ def main():
                  if j.get("geo_keep", True) and j["bucket"] in buckets
                  and not (j["family"] == "vendor"
                           and j["bucket"] in NO_VENDOR_BUCKETS)]
-    dropped_geo = before_geo - len(shortlist) - abroad_no
+    dropped_geo = before_geo - len(shortlist) - len(abroad_no) - abroad_unread
 
     # --max-age again, now that hydrate may have supplied the date.
     #
@@ -2116,6 +2172,9 @@ def main():
             conn.execute("INSERT OR IGNORE INTO seen VALUES(?,?,?,?)",
                          (j["url"], j["title"], j["company"], now))
         pending.release(conn, let_go | {j["url"] for j in hits})
+        for j in abroad_no:
+            conn.execute("INSERT OR REPLACE INTO abroad_no VALUES(?,?,?,?)",
+                         (j["url"], j["title"], j["company"], now))
     # fresh is rebuilt from scratch on each attempt: a retry re-runs the
     # INSERTs after a rollback, so appending without clearing would count a
     # posting twice and notify twice.
@@ -2181,8 +2240,12 @@ def main():
          # collapsing its locations rather than that the search got narrower.
          + (f" · {dropped_geo} dropped once \"N Locations\" resolved"
             if dropped_geo else "")
-         + (f" · {abroad_no} remote abroad, not open to Canada"
+         + (f" · {len(abroad_no)} remote abroad, not open to Canada"
             if abroad_no else "")
+         + (f" · {abroad_unread} remote abroad, description unread"
+            if abroad_unread else "")
+         + (f" · {abroad_known} remote abroad, already checked"
+            if abroad_known else "")
          + (f" · {dropped_age} dropped once the posting date arrived"
             if dropped_age else "")
          # The title gate finally reporting itself. Not a count of mistakes -
