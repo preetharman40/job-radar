@@ -4218,3 +4218,27 @@ not a tidy-up, and it must not take the `best_count` history with it.
 
 The one board that really was dead, `greenhouse/technology`, is removed. It
 answered 404 on both the US and EU hosts and had one posting at its best.
+
+## A board that answers with nothing may have moved (2026-12-19)
+
+Twenty boards were answering 200 with zero postings. A zero is not an error,
+so nothing flags it beyond the health lane's regression alert, and a same-name
+probe of the other platforms finds only the easy cases. Each employer's own
+careers page was read to see what it links to today. Six had moved:
+
+| was | now |
+|---|---|
+| `greenhouse/upgrade` | `ashby/upgrade` |
+| `greenhouse/tucows` | `greenhouse/remotetcx` (board name "Tucows Inc.") |
+| `smartrecruiters/VeoliaEnvironnementSA` | `smartrecruiters/Veolia` |
+| `smartrecruiters/Gameloft` | Teamtailor, `gameloft.teamtailor.com` |
+| `greenhouse/kentik` | acquired by Infoblox: Oracle `efpv.fa.us6.oraclecloud.com`, site `CX_1` |
+| `ashby/sanctuary` | `careers.kula.ai/sanctuary-ai` — no adapter, removed |
+
+Eleven are simply empty: the employer's careers page still points at the board
+being read. Three could not be determined (Coursera, FiscalNote, Autodesk).
+The full list is in `targets.json` under `_moved_note_2026_12_19`.
+
+Veolia has 2,465 postings and the SmartRecruiters adapter reads the first 500,
+which covered 18 of its 37 Canadian postings when measured. The per-company
+endpoint accepts `country=ca`; using it is a possible follow-up, not done here.
