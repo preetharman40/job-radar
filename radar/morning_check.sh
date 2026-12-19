@@ -157,6 +157,11 @@ for src in sorted(k for k in cad if not k.startswith("_")):
           f"{len(hours)} hours/day at "
           f"{', '.join('%02d:00' % h for h in sorted(hours))}"
           f"{' - skipped this hour' if state else ' - polling this hour'}")
+    again = (cad[src] or {}).get("retry_hours")
+    if isinstance(again, list) and again:
+        print(f"  {src} RETRIES at "
+              f"{', '.join('%02d:00' % h for h in sorted(again))} - only "
+              f"boards whose last attempt was not a full read")
 EOJ
 echo
 echo "---- 7c. jobs waiting for a description ----"
