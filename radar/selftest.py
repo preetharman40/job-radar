@@ -960,6 +960,43 @@ def _counts():
                  for t in ("seen", "live", "sweeps"))
 
 
+@check(4, "platforms said to list descriptions really do")
+def _in_list():
+    """Ten platforms were trusted to deliver the description in pass 1. Two
+    never did, and nothing measured it: the postings scored 14 on a title and
+    were never tracked. This reads one live board per such platform and looks
+    at how much text there is beyond the title and location."""
+    import statistics
+    import adapters
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    bad, ok, skipped = [], [], []
+    for plat in adapters.IN_LIST:
+        if plat in adapters.TITLE_ONLY:
+            skipped.append(plat)
+            continue
+        sizes, err = [], ""
+        for tok in (t.get(plat) or [])[:4]:          # first board with postings
+            try:
+                jobs = adapters.ADAPTERS[plat](adapters.expand(plat, tok)[0])
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"[:80]
+                continue
+            sizes = [len(j["blob"]) - len(j["title"]) - len(j["location"])
+                     for j in jobs]
+            if sizes:
+                break
+        if not sizes:
+            if t.get(plat):
+                bad.append(f"{plat}: no postings to measure {err}".strip())
+            continue
+        med = int(statistics.median(sizes))
+        (ok if med >= 150 else bad).append(f"{plat} {med}")
+    note = f"; known title-only: {', '.join(skipped)}" if skipped else ""
+    if bad:
+        return False, ("TITLE ONLY, needs a hydrate: " + "; ".join(bad) + note)
+    return True, "median description chars: " + ", ".join(ok) + note
+
+
 @check(4, "verify_tracked --dry-run writes nothing")
 def _verify_dry():
     # Watch tracked_live, the ONLY table verify_tracked ever writes - and

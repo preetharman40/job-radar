@@ -45,6 +45,19 @@ _MODULES = {
 
 ADAPTERS = {k: getattr(m, "fetch_" + k) for k, m in _MODULES.items()}
 HYDRATORS = {k: m.hydrate for k, m in _MODULES.items() if hasattr(m, "hydrate")}
+
+# Platforms whose pass-1 list response already carries the description, so
+# they have no hydrate. This is a claim about somebody else's API, and for
+# Rippling and Oracle it was false from the day they were added: both lists
+# carry a title and a location and nothing else, and every posting on them was
+# scored on its title. So the claim is written down here, where a new adapter
+# has to make it out loud, and selftest measures it against a live board.
+# `html` is the known exception: one board (Alberta Health Services), a list
+# page of titles, and no description fetch yet.
+IN_LIST = ("amazon", "html", "lever", "recruitee", "taleo", "teamtailor",
+           "workable", "wpjobs")
+TITLE_ONLY = {"html": "list page carries titles only; no description fetch"}
+
 _EXPAND = {k: m.expand for k, m in _MODULES.items() if hasattr(m, "expand")}
 
 
@@ -59,8 +72,8 @@ def expand(src, tok):
 # looks_like(html)` - so that a caller's import says which platform it depends
 # on. WD_TRUNCATED and WD_READS are here because the sweep report is written
 # by job_radar and what they describe is decided inside the adapter.
-__all__ = ["ADAPTERS", "HYDRATORS", "WD_READS", "WD_TRUNCATED", "expand",
-           "platform"]
+__all__ = ["ADAPTERS", "HYDRATORS", "IN_LIST", "TITLE_ONLY", "WD_READS",
+           "WD_TRUNCATED", "expand", "platform"]
 
 from .workday import WD_READS, WD_TRUNCATED                        # noqa: E402,F401
 
@@ -76,6 +89,12 @@ def platform(name):
 # instead. (Keep this last: it checks what everything above built.)
 _FILES = {f[:-3] for f in os.listdir(os.path.dirname(os.path.abspath(__file__)))
           if f.endswith(".py") and not f.startswith("_")}
+if set(HYDRATORS) | set(IN_LIST) != set(_MODULES) or \
+        set(HYDRATORS) & set(IN_LIST):
+    raise ImportError("adapters: every platform needs either a hydrate() or "
+                      "an entry in IN_LIST, and not both: "
+                      f"{sorted(set(_MODULES) ^ (set(HYDRATORS) | set(IN_LIST)))}"
+                      f" {sorted(set(HYDRATORS) & set(IN_LIST))}")
 if _FILES != set(_MODULES):
     raise ImportError("adapters: modules on disk do not match the registry: "
                       f"unwired={sorted(_FILES - set(_MODULES))} "

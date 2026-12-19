@@ -853,11 +853,13 @@ def will_hydrate(j):
     """Does this posting cost a pass-2 HTTP request?
 
     Read by hydrate() and by main()'s request counter, so the count and the
-    behaviour cannot drift apart. Ten of the 22 platforms deliver the
-    description in the pass-1 list response - lever's `descriptionPlain`,
-    workable, rippling, teamtailor, recruitee, taleo, wpjobs, oracle, amazon,
-    html - and those cost nothing here however many finalists they produce.
-    The other twelve need one request each.
+    behaviour cannot drift apart. Eight platforms deliver the description in
+    the pass-1 list response - lever's `descriptionPlain`, workable,
+    teamtailor, recruitee, taleo, wpjobs, amazon, html - and those cost
+    nothing here however many finalists they produce. The rest need one
+    request each. Rippling and Oracle were on the first list until 2026-12-18
+    and never belonged there; selftest now measures the claim instead of
+    trusting it.
     """
     kind = j.get("hyd")
     return bool(kind and adapters.HYDRATORS.get(kind[0]))

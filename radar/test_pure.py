@@ -4303,6 +4303,138 @@ class TestBoardHealthTriage(unittest.TestCase):
         self.assertEqual(self.bh.classify(err, code), "unclear")
 
 
+class TestRipplingAndOracleDescriptions(unittest.TestCase):
+    """Both adapters were filed as "description arrives in the list" and
+    neither list carries one, so every posting on 24 boards was scored on its
+    title. Ten matched over three months and none was tracked."""
+
+    def setUp(self):
+        self.rp, self.orc = adapters.rippling, adapters.oracle
+        self._rp, self._orc = self.rp.req, self.orc.req
+
+    def tearDown(self):
+        self.rp.req, self.orc.req = self._rp, self._orc
+
+    def test_both_platforms_are_read_in_pass_two(self):
+        self.assertIn("rippling", adapters.HYDRATORS)
+        self.assertIn("oracle", adapters.HYDRATORS)
+
+    def test_rippling_list_rows_carry_what_the_detail_call_needs(self):
+        self.rp.req = lambda url: [
+            {"name": "Senior SRE Developer", "uuid": "abc-1",
+             "url": "https://ats.rippling.com/nesto/jobs/abc-1",
+             "workLocation": {"label": "Montreal, Canada"}},
+            {"name": "No id", "url": "u2", "workLocation": {"label": "X"}}]
+        a, b = self.rp.fetch_rippling("nesto")
+        self.assertEqual(a["hyd"], ("rippling", "nesto", "abc-1"))
+        self.assertTrue(jr.will_hydrate(a))
+        self.assertIsNone(b["hyd"])          # nothing to ask for, so no request
+        self.assertFalse(jr.will_hydrate(b))
+
+    def test_rippling_reads_role_and_company(self):
+        seen = []
+
+        def req(url):
+            seen.append(url)
+            return {"description": {"role": "<p>Run <b>Kubernetes</b></p>",
+                                    "company": "<p>Terraform shop</p>"},
+                    "createdOn": "2026-10-21T13:35:57-07:00"}
+        self.rp.req = req
+        j = {"blob": "Senior SRE Developer Montreal", "posted": "", "age": None}
+        self.rp.hydrate(j, ("rippling", "nesto", "abc-1"))
+        self.assertEqual(seen, ["https://api.rippling.com/platform/api/ats/v1"
+                                "/board/nesto/jobs/abc-1"])
+        self.assertIn("Kubernetes", j["blob"])
+        self.assertIn("Terraform", j["blob"])
+        self.assertTrue(j["blob"].startswith("Senior SRE Developer Montreal "))
+        # createdOn is not a posting date and must not reach --max-age
+        self.assertEqual((j["posted"], j["age"]), ("", None))
+
+    def test_rippling_posting_filed_wholly_under_company_is_still_read(self):
+        """nesto: `role` is a dash, the posting is under `company`."""
+        self.rp.req = lambda url: {"description": {
+            "role": " - ", "company": "<p>Ansible and Docker</p>"}}
+        j = {"blob": "t"}
+        self.rp.hydrate(j, ("rippling", "nesto", "x"))
+        self.assertIn("Ansible and Docker", j["blob"])
+
+    def test_rippling_with_no_text_raises_so_the_posting_is_held(self):
+        for payload in ({}, {"description": None},
+                        {"description": {"role": " - ", "company": ""}}, []):
+            self.rp.req = lambda url, p=payload: p
+            j = {"blob": "t"}
+            with self.assertRaises(ValueError):
+                self.rp.hydrate(j, ("rippling", "nesto", "x"))
+            self.assertEqual(j["blob"], "t")
+
+    def test_rippling_description_is_capped(self):
+        self.rp.req = lambda url: {"description": {"role": "x" * 50000}}
+        j = {"blob": "t"}
+        self.rp.hydrate(j, ("rippling", "nesto", "x"))
+        self.assertLessEqual(len(j["blob"]), 8002)
+
+    def test_oracle_list_rows_carry_host_site_number_and_id(self):
+        self.orc.req = lambda url: {"items": [{"requisitionList": [
+            {"Id": "21699", "Title": "Senior DevOps Developer",
+             "PrimaryLocation": "Burnaby, BC, Canada",
+             "PostedDate": "2026-12-10"},
+            {"Title": "No id"}]}]}
+        a, b = self.orc.fetch_oracle({"name": "Fortinet", "host": "h.example/",
+                                      "site": "CX_2001", "site_number": "N_7"})
+        self.assertEqual(a["hyd"], ("oracle", "h.example", "N_7", "21699"))
+        self.assertIsNone(b["hyd"])
+
+    def test_oracle_reads_the_posting_and_not_the_employer_blurb(self):
+        seen = []
+
+        def req(url):
+            seen.append(url)
+            return {"items": [{
+                "ExternalDescriptionStr": "<p>Build <b>CI/CD</b> pipelines</p>",
+                "ExternalResponsibilitiesStr": "<ul><li>Jenkins</li></ul>",
+                "ExternalQualificationsStr": None,
+                "CorporateDescriptionStr": "<p>Fortinet secures the cloud</p>"}]}
+        self.orc.req = req
+        j = {"blob": "Senior DevOps Developer Burnaby"}
+        self.orc.hydrate(j, ("oracle", "h.example", "N_7", "21699"))
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0].startswith(
+            "https://h.example/hcmRestApi/resources/latest/"
+            "recruitingCEJobRequisitionDetails?"))
+        self.assertIn("finder=ById;Id=%2221699%22,siteNumber=N_7", seen[0])
+        self.assertIn("CI/CD", j["blob"])
+        self.assertIn("Jenkins", j["blob"])
+        self.assertNotIn("Fortinet secures", j["blob"])
+
+    def test_oracle_with_no_requisition_or_no_text_raises(self):
+        for payload in ({}, {"items": []}, {"items": [{}]},
+                        {"items": [{"CorporateDescriptionStr": "only this"}]}):
+            self.orc.req = lambda url, p=payload: p
+            j = {"blob": "t"}
+            with self.assertRaises(ValueError):
+                self.orc.hydrate(j, ("oracle", "h", "CX_1", "1"))
+            self.assertEqual(j["blob"], "t")
+
+    def test_a_failed_read_is_recorded_not_scored_as_a_bare_title(self):
+        def boom(url):
+            raise urllib.error.HTTPError(url, 503, "busy", {}, None)
+        self.rp.req = boom
+        j = fc.job("rippling", "nesto", "Senior SRE Developer", "Montreal",
+                   "u", "", None, "Senior SRE Developer Montreal",
+                   hyd=("rippling", "nesto", "abc-1"))
+        jr.hydrate(j)
+        self.assertIn("HTTPError", j["no_jd"])
+        self.assertFalse(j["closed"])
+
+    def test_every_platform_is_either_read_in_pass_two_or_declared_in_list(self):
+        """A new adapter has to say which it is; selftest measures the claim."""
+        self.assertEqual(set(adapters.HYDRATORS) | set(adapters.IN_LIST),
+                         set(adapters.ADAPTERS))
+        self.assertFalse(set(adapters.HYDRATORS) & set(adapters.IN_LIST))
+        self.assertNotIn("rippling", adapters.IN_LIST)
+        self.assertNotIn("oracle", adapters.IN_LIST)
+
+
 class TestAshbyMissingBoard(unittest.TestCase):
     """Ashby answers HTTP 200 for a board that does not exist.
 

@@ -4124,3 +4124,36 @@ A posting whose description fails now goes to `pending_jd` instead of `seen`:
 The hold and the claim are written in one transaction, so a posting is always
 in one table or the other. `pending.py` lists what is waiting, the morning
 check prints it, and anything held over 72h fails the selftest.
+
+## Rippling and Oracle were scored on titles (2026-12-18)
+
+The retry above only helps a posting whose description fetch *failed*. Two
+platforms never made the fetch at all. Rippling and Oracle were filed with the
+platforms that "deliver the description in the list call", and neither list
+does: Rippling returns five keys (name, url, uuid, department, location) and
+Oracle's `findReqs` returns the title, location and job family. Measured across
+every board on 2026-12-17, the text beyond title and location was 1 character
+on Rippling (21 boards) and 6 on Oracle (3 boards). A mid-level tier-4 title
+with no description scores 14, one under the tracking threshold, so over three
+months ten postings matched on those boards and none was tracked.
+
+Both now have a `hydrate()`:
+
+- **Rippling** — `…/board/{token}/jobs/{uuid}`. `description` is an object with
+  `role` and `company`; both are read, because nesto files the whole posting
+  under `company`. `createdOn` is not used as a posting date: it is when the
+  record was made, and feeding it to `--max-age` would drop postings this
+  platform has always shown.
+- **Oracle** — `recruitingCEJobRequisitionDetails`, finder `ById`, with the
+  site number. Description, responsibilities and qualifications are read;
+  `CorporateDescriptionStr` (the employer's own blurb) is not.
+
+A failed read goes through the same hold-and-retry as every other platform.
+
+The wider fault was an unmeasured claim. `adapters.IN_LIST` now names the
+platforms that claim to list descriptions, import fails if a platform has
+neither a `hydrate()` nor an entry there, and selftest reads one live board
+per listed platform and fails if the median text beyond the title is under
+150 characters. `html` (one board, Alberta Health Services) is the declared
+exception in `adapters.TITLE_ONLY`: its list page carries titles only and it
+has no description fetch yet.
