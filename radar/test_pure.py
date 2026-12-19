@@ -4841,6 +4841,93 @@ class TestBoardHealthOnAFreshDatabase(unittest.TestCase):
             self.bh.db().close()
         self.assertEqual(self._cols().count("errors"), 1)
 
+    def _seed(self, keys):
+        c = self.bh.db()
+        c.executemany("INSERT INTO board_health(board,platform,last_count,"
+                      "best_count,zeroes,checked,errors) VALUES(?,?,0,9,0,'x',5)",
+                      [(k, k.split("/")[0]) for k in keys])
+        c.commit()
+        c.close()
+
+    def _boards(self):
+        c = sqlite3.connect(self.db)
+        try:
+            return sorted(b for (b,) in c.execute("SELECT board FROM board_health"))
+        finally:
+            c.close()
+
+    def _prune(self, tg):
+        self.bh.adapters.ADAPTERS = {"greenhouse": None, "oracle": None,
+                                     "workday": None}
+        c = self.bh.db()
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                return self.bh.prune(c, tg), out.getvalue()
+        finally:
+            c.close()
+
+    def test_a_board_taken_out_of_targets_is_forgotten(self):
+        """2026-12-19: seven boards removed on the 16th were still reported
+        as not answering, because rows were only ever added."""
+        self._seed(["greenhouse/kept", "greenhouse/cribl", "oracle/Fortinet",
+                    "workday/BMO"])
+        gone, out = self._prune({"greenhouse": ["kept"],
+                                 "oracle": [{"name": "Fortinet", "host": "h"}],
+                                 "workday": [{"name": "BMO"}],
+                                 "_paused": {"workday": "2027-01-01T00:00:00Z"}})
+        self.assertEqual(gone, ["greenhouse/cribl"])
+        # a named target and a paused platform are still configured: kept
+        self.assertEqual(self._boards(), ["greenhouse/kept", "oracle/Fortinet",
+                                          "workday/BMO"])
+        self.assertIn("greenhouse/cribl", out)
+
+    def test_nothing_to_forget_is_silent(self):
+        self._seed(["greenhouse/kept"])
+        self.assertEqual(self._prune({"greenhouse": ["kept"]}), ([], ""))
+
+    def test_a_gutted_targets_file_does_not_take_the_history_with_it(self):
+        keys = [f"greenhouse/b{i}" for i in range(self.bh.PRUNE_LIMIT + 1)]
+        self._seed(keys + ["greenhouse/kept"])
+        gone, out = self._prune({"greenhouse": ["kept"]})
+        self.assertEqual(gone, [])
+        self.assertEqual(len(self._boards()), len(keys) + 1)
+        self.assertIn("nothing removed", out)
+        # and an empty config removes nothing either, however few rows
+        c = sqlite3.connect(self.db)
+        c.execute("DELETE FROM board_health WHERE board != 'greenhouse/kept'")
+        c.commit()
+        c.close()
+        gone, out = self._prune({})
+        self.assertEqual(gone, [])
+        self.assertEqual(self._boards(), ["greenhouse/kept"])
+
+    def test_exactly_the_limit_is_still_a_tidy_up(self):
+        keys = [f"greenhouse/b{i}" for i in range(self.bh.PRUNE_LIMIT)]
+        self._seed(keys + ["greenhouse/kept"])
+        gone, _ = self._prune({"greenhouse": ["kept"]})
+        self.assertEqual(len(gone), self.bh.PRUNE_LIMIT)
+        self.assertEqual(self._boards(), ["greenhouse/kept"])
+
+    def test_the_health_run_prunes_and_prune_alone_samples_nothing(self):
+        self._seed(["greenhouse/ok", "greenhouse/removed"])
+        with open(self.tgt, "w") as fh:
+            json.dump({"greenhouse": ["ok"]}, fh)
+        asked = []
+        self.bh.adapters.ADAPTERS = {
+            "greenhouse": lambda tok: asked.append(tok) or [1]}
+        sys.argv = ["board_health.py", "--prune"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.bh.main(), 0)
+        self.assertEqual((self._boards(), asked), (["greenhouse/ok"], []))
+        # a normal run forgets too, then samples what is left
+        self._seed(["greenhouse/removed"])
+        self.bh.jr.ntfy_topic = lambda: None
+        sys.argv = ["board_health.py", "--workers", "1"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.bh.main()
+        self.assertEqual((self._boards(), asked), (["greenhouse/ok"], ["ok"]))
+
     def test_a_missing_sweeps_table_reports_rather_than_crashes(self):
         with open(self.tgt, "w") as fh:
             json.dump({"greenhouse": ["ok"]}, fh)

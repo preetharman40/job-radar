@@ -196,8 +196,55 @@ def sample(task):
 STALE_SWEEP_HOURS = 20
 
 
+# The most rows a prune will remove in one go. A handful of boards are dropped
+# at a time; a targets.json that has lost half its contents is a broken file,
+# and that must not take months of best_count history with it.
+PRUNE_LIMIT = 25
+
+
+def configured(tg):
+    """Every board key targets.json currently asks for, paused or not."""
+    return {f"{src}/{tok.get('name', str(tok)) if isinstance(tok, dict) else tok}"
+            for src in adapters.ADAPTERS for tok in tg.get(src, [])}
+
+
+def prune(conn, tg):
+    """Forget boards that are no longer in targets.json.
+
+    Rows were only ever added. A board removed from the config kept its last
+    row for good, and its last row is usually an error - that is why it was
+    removed. On 2026-12-19 the morning check listed eight boards as not
+    answering; seven had been taken out three days earlier, and the selftest's
+    dark-platform fraction was counting them too.
+
+    Returns the keys removed. Removes nothing if the answer looks like a
+    damaged config rather than a tidy-up.
+    """
+    want = configured(tg)
+    have = [b for (b,) in conn.execute("SELECT board FROM board_health")]
+    gone = sorted(b for b in have if b not in want)
+    if not gone:
+        return []
+    if not want or len(gone) > PRUNE_LIMIT:
+        print(f"  !! {len(gone)} of {len(have)} health rows are for boards not "
+              f"in targets.json - too many to be a tidy-up, nothing removed")
+        return []
+
+    def _go():
+        conn.executemany("DELETE FROM board_health WHERE board=?",
+                         [(b,) for b in gone])
+    if not jr.db_write(conn, _go, label="board_health-prune"):
+        print("  !! could not prune board_health - database stayed locked")
+        return []
+    print(f"  forgot {len(gone)} board(s) no longer in targets.json: "
+          + ", ".join(gone))
+    return gone
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--prune", action="store_true",
+                    help="only forget boards no longer in targets.json")
     ap.add_argument("--report", action="store_true", help="show history, record nothing")
     ap.add_argument("--notify", action="store_true", help="push regressions to ntfy")
     ap.add_argument("--workers", type=int, default=12)
@@ -217,6 +264,9 @@ def main():
         return 0
 
     tg = json.load(open(jr.TARGETS))
+    prune(conn, tg)
+    if a.prune:
+        return 0
     # Honour a platform pause. Without this the health lane keeps probing a
     # platform the sweep has stopped touching, which costs the traffic the
     # pause exists to stop AND walks its error counter up toward an alert

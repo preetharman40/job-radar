@@ -4201,3 +4201,20 @@ session, and `recruiting.calgary.ca` publishes no robots.txt.
 With that, `adapters.TITLE_ONLY` is empty and `IN_LIST` is down to six
 platforms, each measured by selftest. Selftest also fails on any `html` target
 with no `description` block, since that is a board scored on titles.
+
+## Board health never forgot a board (2026-12-19)
+
+`board_health` only ever added rows. A board taken out of `targets.json` kept
+its last row for good, and since boards are usually removed because they are
+erroring, that row said "did not answer". The morning check listed eight dead
+boards on 2026-12-19; seven had been removed on the 16th (four moved to Ashby,
+three dropped), and the selftest's dark-platform fraction was counting them.
+
+Each health run now starts by forgetting boards that are no longer configured,
+and `board_health.py --prune` does only that. A paused platform's boards are
+still configured and are kept. If more than 25 rows would go, or the config
+lists no boards at all, nothing is removed: that is a damaged `targets.json`,
+not a tidy-up, and it must not take the `best_count` history with it.
+
+The one board that really was dead, `greenhouse/technology`, is removed. It
+answered 404 on both the US and EU hosts and had one posting at its best.
