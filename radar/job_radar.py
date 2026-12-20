@@ -79,7 +79,9 @@ __all__ = [
     "hydrate", "will_hydrate", "append_to_tracker", "main",
     # tracker duplicate guard
     "dupe_norm", "loc_compatible", "parse_tracker_rows",
-    "tracker_row_active", "find_tracker_dupe",
+    "tracker_row_active", "find_tracker_dupe", "TRACK_VAGUE_LOC",
+    "DISMISSED_JOB_DDL", "pretty_company",
+    "TRACKER_HEADER", "TRACKER_FOOTER",
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
     "atomic_write", "PAUSE_KEY", "paused_sources", "PACE_KEY",
@@ -1424,6 +1426,14 @@ TRACK_BLOCK_RE = re.compile(r"(?ms)^## (\d+)\. .*?(?=^## \d+\.|\Z)")
 TRACK_CLOSED = ("rejected", "declined", "closed", "withdrawn")
 
 
+# One definition, because three programs create this table: the sweep's db(),
+# the web app at delete time, and reposts.py.
+DISMISSED_JOB_DDL = (
+    "CREATE TABLE IF NOT EXISTS dismissed_job("
+    "url TEXT PRIMARY KEY, company TEXT, title TEXT, location TEXT, "
+    "source TEXT, at TEXT)")
+
+
 def dupe_norm(s):
     """Fold a company, title or location for duplicate comparison."""
     s = re.sub(r"\(.*?\)", " ", (s or "").lower())
@@ -1460,15 +1470,17 @@ def parse_tracker_rows(body):
         u = re.search(r"\*\*Apply:\*\*\s*(\S+)", blk)
         lo = re.search(r"\*\*Location:\*\*\s*(.*?)\s*-\s*bucket", blk)
         s = re.search(r"\*\*ATS:\*\*\s*(\S+)", blk)
+        f = re.search(r"\*\*Found:\*\*\s*(\d{4}-\d{2}-\d{2})", blk)
         meta[m.group(1)] = (u.group(1) if u else "",
                             lo.group(1) if lo else "",
-                            s.group(1) if s else "")
+                            s.group(1) if s else "",
+                            f.group(1) if f else "")
     rows = []
     for num, co, ti, status in TRACK_ROW_RE.findall(body):
-        url, loc, src = meta.get(num, ("", "", ""))
+        url, loc, src, found = meta.get(num, ("", "", "", ""))
         rows.append({"num": int(num), "company": co.strip(), "title": ti.strip(),
                      "status": status.strip().strip("` "), "location": loc,
-                     "source": src, "url": url})
+                     "source": src, "url": url, "found": found})
     return rows
 
 
@@ -1743,6 +1755,9 @@ def db():
     # re-adds them, because dedupe only looks at URLs currently in the file.
     c.execute("CREATE TABLE IF NOT EXISTS dismissed("
               "url TEXT PRIMARY KEY, at TEXT)")
+    # What each deleted job WAS. `dismissed` knows only the link, and LinkedIn
+    # gives a repost a new one - see reposts.py.
+    c.execute(DISMISSED_JOB_DDL)
     # Titles the TITLE GATE rejected that still look like infra work. Pure
     # diagnostics: nothing reads this table to make a decision. A table rather
     # than a log file because a full sweep re-rejects the same titles 26 times

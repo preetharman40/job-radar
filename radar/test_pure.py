@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -48,6 +49,7 @@ import job_radar as jr                                             # noqa: E402
 import logq                                                        # noqa: E402
 import notify_send as ns                                           # noqa: E402
 import reads                                                       # noqa: E402
+import reposts                                                     # noqa: E402
 
 # title_match consults VENDORS, which main() normally fills from targets.json.
 # Without this the vendor family never matches and a third of the title rules
@@ -7843,6 +7845,548 @@ class TestRetryOfBoardsNotReadInFull(unittest.TestCase):
             src = fh.read()
         self.assertIn("selftest.snapshot_age(taken)", src)
         self.assertIn("python3 reads.py", src)
+
+
+def _tracker_body(*jobs):
+    """A tracker file holding `jobs`: dicts with num, company, title,
+    location, source, url, and optionally status and found."""
+    rows, blocks = [], []
+    for j in jobs:
+        rows.append(f"| {j['num']} | {j['company']} | {j['title']} | "
+                    f"{j['location']} | 2026-12-01 | — | 14 | | "
+                    f"`{j.get('status', 'toapply')}` | Read the JD |")
+        day = j.get("found", "2026-12-10")
+        found = f"- **Found:** {day}\n" if day else ""
+        blocks.append(
+            f"\n## {j['num']}. {j['company']} - {j['title']}\n\n"
+            f"- **Apply:** {j['url']}\n"
+            f"- **Location:** {j['location']} - bucket `ON`\n"
+            f"- **Level:** mid · **Score:** 14 · **ATS:** {j['source']}\n"
+            f"{found}\n---\n")
+    return (jr.TRACKER_HEADER + "\n".join(rows) + "\n" + "".join(blocks)
+            + jr.TRACKER_FOOTER)
+
+
+LI = "https://www.linkedin.com/jobs/view/"
+
+
+def _li(num, jid, company="Acme Corp", title="DevOps Engineer",
+        location="Toronto, ON", **kw):
+    return {"num": num, "company": company, "title": title,
+            "location": location, "source": "linkedin.com",
+            "url": f"{LI}{jid}", **kw}
+
+
+class TestLinkedInReposts(unittest.TestCase):
+    """A mailed job you already have, arriving under a new LinkedIn number.
+
+    Measured on the tracker as it stood on 2026-12-20: 249 of 542 rows came
+    from LinkedIn mail and 41 of them repeated a company and title already
+    there. Every check the lane had was by link, and LinkedIn gives a repost a
+    new one. Replayed through same_job, 28 of the 41 are reposts and 13 name a
+    different place and stay separate jobs.
+    """
+
+    TODAY = datetime(2026, 12, 20).date()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmp, "seen.sqlite3")
+        self.conn = sqlite3.connect(self.db)
+        self.conn.execute("CREATE TABLE dismissed(url TEXT PRIMARY KEY, at TEXT)")
+        self.conn.execute("CREATE TABLE tracked_live(url TEXT PRIMARY KEY, "
+                          "state TEXT)")
+        reposts.ensure(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+
+    # ---- what makes two rows one job --------------------------------------
+    def test_a_row_with_no_employer_is_never_a_repost(self):
+        """Mail that names no employer is filed under its SOURCE. Matching on
+        that would merge every unnamed "DevOps Engineer"."""
+        self.assertIsNone(reposts.job_key({"company": "", "title": "DevOps"}))
+        self.assertIsNone(reposts.job_key({"company": None, "title": "DevOps"}))
+        self.assertIsNone(reposts.job_key({"company": "Acme", "title": ""}))
+        nameless = {"company": None, "title": "DevOps Engineer",
+                    "location": "Toronto, ON", "source": "linkedin.com"}
+        self.assertFalse(reposts.same_job(nameless, dict(nameless)))
+        self.assertIsNone(reposts.find(
+            nameless, [_li(1, "111", company="Linkedin.com")], []))
+
+    def test_one_publisher_names_one_place_one_way(self):
+        for a, b, want in (
+                ("Toronto, ON", "Toronto, ON", True),
+                ("Toronto, ON", "Toronto, ON (Hybrid)", True),
+                ("Toronto", "Toronto, ON", True),
+                ("not stated", "not stated", True),
+                ("", "", True),
+                # A remote req and a city req under one title are two jobs.
+                ("Canada", "Toronto, ON", False),
+                ("Canada (Remote)", "Calgary, AB", False),
+                ("", "Toronto, ON", False),
+                ("not stated", "Toronto, ON", False),
+                ("Toronto, ON", "Calgary, AB", False)):
+            with self.subTest(a=a, b=b):
+                self.assertEqual(reposts.same_place(a, b), want)
+                self.assertEqual(reposts.same_place(b, a), want)
+
+    def test_two_publishers_may_describe_one_req_differently(self):
+        """The Deloitte pair the tracker guard was built on: "Canada" from one
+        channel, "Toronto, ON, CA" from another. Between publishers the vague
+        one still matches; inside one publisher it does not."""
+        a = {"company": "Deloitte", "title": "Cloud Engineer",
+             "location": "Canada", "source": "linkedin.com"}
+        b = {**a, "location": "Toronto, ON, CA", "source": "successfactors"}
+        self.assertTrue(reposts.same_job(a, b))
+        self.assertFalse(reposts.same_job(a, {**b, "source": "linkedin.com"}))
+
+    def test_employer_and_title_must_both_match(self):
+        a = _li(1, "1")
+        self.assertTrue(reposts.same_job(a, _li(2, "2")))
+        self.assertTrue(reposts.same_job(a, _li(2, "2", company="ACME CORP",
+                                                title="DevOps  Engineer")))
+        self.assertFalse(reposts.same_job(a, _li(2, "2", company="Acme Labs")))
+        self.assertFalse(reposts.same_job(a, _li(2, "2",
+                                                 title="Senior DevOps Engineer")))
+
+    # ---- the tracker -------------------------------------------------------
+    def test_parse_tracker_rows_reads_the_found_date(self):
+        body = _tracker_body(_li(1, "111", found="2026-11-30"),
+                             _li(2, "222", found=""))
+        got = {r["num"]: r["found"] for r in jr.parse_tracker_rows(body)}
+        self.assertEqual(got, {1: "2026-11-30", 2: ""})
+
+    def test_a_new_number_for_a_tracked_job_is_a_repost(self):
+        rows = reposts.tracked(_tracker_body(_li(7, "111")), self.TODAY)
+        hit = reposts.find(_li(0, "999"), rows, [])
+        self.assertEqual(hit, {"kind": "tracker", "num": 7, "status": "toapply"})
+        self.assertIn("row #7", reposts.describe(hit))
+        self.assertNotIn("applied", reposts.describe(hit))
+
+    def test_a_repost_of_a_job_you_applied_to_says_so(self):
+        rows = reposts.tracked(
+            _tracker_body(_li(7, "111", status="applied")), self.TODAY)
+        self.assertIn("you already applied",
+                      reposts.describe(reposts.find(_li(0, "999"), rows, [])))
+
+    def test_a_different_city_is_a_different_job(self):
+        rows = reposts.tracked(_tracker_body(_li(7, "111")), self.TODAY)
+        self.assertIsNone(reposts.find(_li(0, "999", location="Calgary, AB"),
+                                       rows, []))
+        self.assertIsNone(reposts.find(_li(0, "999", location="Canada"),
+                                       rows, []))
+
+    def test_a_rejected_or_closed_row_lets_go(self):
+        """The same rule append_to_tracker uses: the title reappearing after a
+        rejection, or after the posting was found gone, is a new opening."""
+        body = _tracker_body(_li(7, "111", status="rejected"),
+                             _li(8, "222", title="SRE"),
+                             _li(9, "333", title="Platform Engineer"))
+        rows = reposts.tracked(body, self.TODAY, closed={f"{LI}222"},
+                               dismissed={f"{LI}333"})
+        self.assertEqual(rows, [])
+
+    def test_a_tracked_row_lets_go_after_the_window(self):
+        body = _tracker_body(_li(1, "1", found="2026-10-21"),      # 60 days
+                             _li(2, "2", title="SRE", found="2026-10-20"),
+                             _li(3, "3", title="Cloud Engineer", found=""))
+        nums = lambda days: [r["num"] for r in
+                             reposts.tracked(body, self.TODAY, days)]
+        self.assertEqual(nums(60), [1, 3])
+        # No Found date: the row is in plain sight, so it keeps its claim.
+        self.assertEqual(nums(5), [3])
+        self.assertEqual(nums(0), [1, 2, 3])               # 0 = for ever
+
+    # ---- deleted jobs ------------------------------------------------------
+    def test_a_deleted_job_is_remembered_for_what_it_was(self):
+        self.assertTrue(reposts.remember(self.conn, _li(1, "111"),
+                                         "2026-12-20T11:08:35"))
+        mem = reposts.deleted(self.conn, self.TODAY)
+        self.assertEqual(len(mem), 1)
+        hit = reposts.find(_li(0, "999"), [], mem)
+        self.assertEqual(hit, {"kind": "deleted", "at": "2026-12-20"})
+        self.assertIn("deleted on 2026-12-20", reposts.describe(hit))
+        self.assertIsNone(reposts.find(_li(0, "999", title="SRE"), [], mem))
+
+    def test_a_deletion_with_nothing_to_match_on_is_not_recorded(self):
+        for row in (None, {}, {"url": "", "company": "A", "title": "B"},
+                    {"url": "u", "company": "", "title": "B"},
+                    {"url": "u", "company": "A", "title": ""}):
+            with self.subTest(row=row):
+                self.assertFalse(reposts.remember(self.conn, row, "2026-12-20"))
+        self.assertEqual(reposts.deleted(self.conn, self.TODAY), [])
+
+    def test_a_deleted_job_lets_go_after_the_window(self):
+        for jid, title, at in (("1", "A", "2026-10-21T09:00:00"),   # 60 days
+                               ("2", "B", "2026-10-20T09:00:00"),   # 61
+                               ("3", "C", "garbage"),
+                               ("4", "D", "")):
+            reposts.remember(self.conn, _li(0, jid, title=title), at)
+        titles = lambda days: sorted(
+            r["title"] for r in reposts.deleted(self.conn, self.TODAY, days))
+        self.assertEqual(titles(60), ["A"])
+        self.assertEqual(titles(0), ["A", "B"])
+        # An unreadable date is never "recent": pushing a repost costs one
+        # buzz, holding a job back costs the job.
+        self.assertNotIn("C", titles(0))
+
+    def test_no_table_means_nothing_is_remembered(self):
+        c = sqlite3.connect(":memory:")
+        self.assertEqual(reposts.deleted(c, self.TODAY), [])
+
+    def test_the_tracker_is_asked_before_the_deleted_list(self):
+        reposts.remember(self.conn, _li(1, "111"), "2026-12-19")
+        rows = reposts.tracked(_tracker_body(_li(7, "222")), self.TODAY)
+        hit = reposts.find(_li(0, "999"), rows,
+                           reposts.deleted(self.conn, self.TODAY))
+        self.assertEqual(hit["kind"], "tracker")
+
+    def test_known_reads_the_tracker_and_the_database_together(self):
+        path = os.path.join(self.tmp, "applications.md")
+        with open(path, "w") as fh:
+            fh.write(_tracker_body(_li(7, "111"), _li(8, "222", title="SRE")))
+        self.conn.execute("INSERT INTO tracked_live VALUES(?, 'gone')",
+                          (f"{LI}222",))
+        reposts.remember(self.conn, _li(1, "333", title="Cloud Engineer"),
+                         "2026-12-19")
+        rows, mem = reposts.known(self.conn, path, self.TODAY)
+        self.assertEqual([r["num"] for r in rows], [7])
+        self.assertEqual([r["title"] for r in mem], ["Cloud Engineer"])
+        # No tracker file yet is not an error.
+        rows, mem = reposts.known(self.conn, path + ".missing", self.TODAY)
+        self.assertEqual((rows, len(mem)), ([], 1))
+
+    # ---- inside one run ----------------------------------------------------
+    def test_two_numbers_for_one_job_in_one_run_are_merged(self):
+        a = {**_li(0, "1"), "score": 14}
+        b = {**_li(0, "2"), "score": 16}
+        c = {**_li(0, "3", location="Calgary, AB"), "score": 12}
+        d = {**_li(0, "4", title="SRE"), "score": 12}
+        marked = reposts.merge_run([a, b, c, d])
+        self.assertEqual(marked, [a])
+        self.assertEqual(a["same_as"], f"{LI}2")       # the better copy stays
+        for kept in (b, c, d):
+            self.assertNotIn("same_as", kept)
+
+    def test_every_merged_row_has_a_twin_that_was_kept(self):
+        rows = [{**_li(0, str(n)), "score": 12 + n % 3} for n in range(6)]
+        marked = reposts.merge_run(rows)
+        kept = [r for r in rows if "same_as" not in r]
+        self.assertEqual((len(kept), len(marked)), (1, 5))
+        self.assertTrue(all(m["same_as"] == kept[0]["url"] for m in marked))
+        self.assertEqual(kept[0]["score"], max(r["score"] for r in rows))
+
+    # ---- the web app's delete ---------------------------------------------
+    def _serve(self, body):
+        sv = _mod("sv_reposts", "serve.py")
+        path = os.path.join(self.tmp, "applications.md")
+        with open(path, "w") as fh:
+            fh.write(body)
+
+        class NoLock:
+            def __init__(self, *a, **k): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        sv.FileLock, sv.DB = NoLock, self.db
+        return sv, path
+
+    def test_deleting_in_the_web_app_records_what_the_job_was(self):
+        sv, path = self._serve(_tracker_body(
+            _li(7, "111"), _li(8, "222", title="SRE")))
+        self.assertEqual(sv.delete_job(path, f"{LI}111"), (True, "deleted"))
+        (row,) = self.conn.execute(
+            "SELECT url, company, title, location, source FROM dismissed_job"
+        ).fetchall()
+        self.assertEqual(row, (f"{LI}111", "Acme Corp", "DevOps Engineer",
+                               "Toronto, ON", "linkedin.com"))
+        self.assertEqual([u for (u,) in self.conn.execute(
+            "SELECT url FROM dismissed")], [f"{LI}111"])
+        # The next number LinkedIn gives it is recognised.
+        today = datetime.now().date()
+        hit = reposts.find(_li(0, "999"), *reposts.known(self.conn, path, today))
+        self.assertEqual(hit["kind"], "deleted")
+        # The row that was not deleted still claims its own reposts.
+        hit = reposts.find(_li(0, "998", title="SRE"),
+                           *reposts.known(self.conn, path, today))
+        self.assertEqual(hit, {"kind": "tracker", "num": 8, "status": "toapply"})
+
+    def test_a_delete_still_records_the_link_if_the_memory_cannot_be_written(self):
+        sv, path = self._serve(_tracker_body(_li(7, "111")))
+        with unittest.mock.patch.object(
+                reposts, "remember", side_effect=sqlite3.OperationalError("x")):
+            self.assertEqual(sv.delete_job(path, f"{LI}111"), (True, "deleted"))
+        self.assertEqual([u for (u,) in self.conn.execute(
+            "SELECT url FROM dismissed")], [f"{LI}111"])
+
+    # ---- the rows deleted before this existed -------------------------------
+    def test_backfill_takes_only_deliberate_deletes_not_yet_remembered(self):
+        old = _tracker_body(
+            _li(1, "1", title="A"),          # deleted            -> remembered
+            _li(2, "2", title="B"),          # still in tracker   -> no
+            _li(3, "3", title="C"),          # gone, not dismissed-> no
+            _li(4, "4", title="D"),          # already remembered -> no
+            _li(5, "5", company="", title="E"))   # nothing to match on
+        now = _tracker_body(_li(2, "2", title="B"))
+        for jid in ("1", "2", "4", "5"):
+            self.conn.execute("INSERT INTO dismissed VALUES(?,?)",
+                              (f"{LI}{jid}", "2026-11-15T10:00:00"))
+        reposts.remember(self.conn, _li(4, "4", title="D"), "2026-11-15")
+        self.conn.commit()
+
+        self.assertEqual(reposts.backfill(self.conn, old, now), (1, 0))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM dismissed_job").fetchone()[0], 1)   # dry run
+        self.assertEqual(reposts.backfill(self.conn, old, now, True), (1, 1))
+        self.assertEqual(reposts.backfill(self.conn, old, now, True), (0, 0))
+        got = dict(self.conn.execute("SELECT title, at FROM dismissed_job"))
+        # The window runs from the day it was deleted, not from the backfill.
+        self.assertEqual(got, {"A": "2026-11-15T10:00:00", "D": "2026-11-15"})
+
+    # ---- not downloading mail already read ---------------------------------
+    class _M:
+        def __init__(self, reply=None, typ="OK", boom=False):
+            self.reply, self.typ, self.boom, self.asked = reply, typ, boom, []
+
+        def fetch(self, ids, what):
+            self.asked.append((ids, what))
+            if self.boom:
+                raise OSError("connection reset")
+            return self.typ, self.reply
+
+    @staticmethod
+    def _hdr(seq, mid):
+        head = f"Message-ID: {mid}\r\n\r\n".encode() if mid else b"\r\n"
+        return (f"{seq} (BODY[HEADER.FIELDS (MESSAGE-ID)] {{{len(head)}}}"
+                .encode(), head)
+
+    def test_a_message_already_read_is_found_from_its_header_alone(self):
+        ib = _mod("ib_reposts", "inbox.py")
+        M = self._M([self._hdr(1, "<a@x>"), b")", self._hdr(2, "<b@x>"), b")",
+                     self._hdr(3, None), b")"])
+        # Message 3 has no Message-ID. Neither its number nor the word "None"
+        # in the seen list may be taken for it.
+        got = ib.already_read(M, [b"1", b"2", b"3"], {"<a@x>", "3", "None"})
+        self.assertEqual(got, {b"1"})
+        # One command for the whole window, and headers only.
+        self.assertEqual(M.asked, [(b"1,2,3", ib.MSGID_PEEK)])
+        self.assertIn("HEADER.FIELDS (MESSAGE-ID)", ib.MSGID_PEEK)
+        self.assertNotIn("RFC822", ib.MSGID_PEEK)
+
+    def test_anything_unclear_is_downloaded_as_before(self):
+        ib = _mod("ib_reposts2", "inbox.py")
+        seen = {"<a@x>"}
+        for name, M in (
+                ("command fails", self._M(boom=True)),
+                ("server says NO", self._M([self._hdr(1, "<a@x>")], typ="NO")),
+                ("empty reply", self._M([])),
+                ("reply is None", self._M(None)),
+                ("no tuples", self._M([b")", b"junk"])),
+                ("unparseable prefix", self._M([(b"* garbage", b"Message-ID: "
+                                                 b"<a@x>\r\n\r\n")])),
+                ("an id we did not ask for", self._M([self._hdr(9, "<a@x>")]))):
+            with self.subTest(name):
+                self.assertEqual(ib.already_read(M, [b"1"], seen), set())
+        # Nothing to compare against: no command is sent at all.
+        M = self._M([self._hdr(1, "<a@x>")])
+        self.assertEqual(ib.already_read(M, [b"1"], set()), set())
+        self.assertEqual(ib.already_read(M, [], seen), set())
+        self.assertEqual(M.asked, [])
+
+
+class TestMailRunHoldsRepostsBack(unittest.TestCase):
+    """inbox.main() end to end, against a fake mailbox. No network.
+
+    What must hold: a repost is LISTED and flagged, and is neither pushed nor
+    added; a genuinely new job still is both; and a message read on an earlier
+    night is never downloaded again.
+    """
+
+    BLOB = ("DevOps Engineer Kubernetes Terraform AWS CI/CD Docker Linux "
+            "Python Ansible Jenkins Prometheus Helm GitLab")
+
+    def setUp(self):
+        self.ib = _mod("ib_run", "inbox.py")
+        self.tmp = tempfile.mkdtemp()
+        self.tracker = os.path.join(self.tmp, "applications.md")
+        self.dbp = os.path.join(self.tmp, "seen.sqlite3")
+        self.pushed, self.bodies = [], []
+
+    def _job(self, jid, company="Acme Corp", title="DevOps Engineer",
+             location="Toronto, ON"):
+        return {"url": f"{LI}{jid}", "title": title, "company": company,
+                "location": location, "blob": self.BLOB}
+
+    def _run(self, mail, tracker=(), seen_mids=(), deleted=(), argv=()):
+        """mail: {seq: (message-id, [jobs])}. Returns the printed digest."""
+        test, ib = self, self.ib
+        with open(self.tracker, "w") as fh:
+            fh.write(_tracker_body(*tracker))
+
+        class FakeIMAP:
+            def __init__(self, host): pass
+            def login(self, u, p): pass
+            def select(self, folder, readonly=False): pass
+            def logout(self): pass
+
+            def search(self, _, crit):
+                return "OK", [" ".join(str(k) for k in mail).encode()]
+
+            def fetch(self, ids, what):
+                if what == ib.MSGID_PEEK:
+                    out = []
+                    for k in ids.split(b","):
+                        out += [TestLinkedInReposts._hdr(
+                            int(k), mail[int(k)][0]), b")"]
+                    return "OK", out
+                test.bodies.append(int(ids))
+                mid = mail[int(ids)][0]
+                return "OK", [(b"x", f"Message-ID: {mid}\r\nSubject: s\r\n\r\n"
+                               f"{int(ids)}".encode())]
+
+        def extract(msg):
+            seq = int(msg.get_content().strip())
+            return "linkedin.com", "alert", [dict(j) for j in mail[seq][1]]
+
+        class NoLock:
+            def __init__(self, *a, **k): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def notify(jobs, topic):
+            test.pushed += [j["url"] for j in jobs]
+            return len(jobs)
+
+        P = unittest.mock.patch.object
+        out = io.StringIO()
+        with P(jr, "DB", self.dbp), P(jr, "TRACKER", self.tracker), \
+                P(jr, "FileLock", NoLock), P(jr, "notify", notify), \
+                P(jr, "ntfy_topic", lambda: "t"), \
+                P(ib.imaplib, "IMAP4_SSL", FakeIMAP), \
+                P(ib, "extract", extract), \
+                P(ib, "load_config", lambda: {"host": "h", "user": "u",
+                                              "password": "p"}), \
+                P(sys, "argv", ["inbox.py", "--notify", "--track", *argv]), \
+                contextlib.redirect_stdout(out):
+            c = jr.db()
+            ib.db().close()
+            for m in seen_mids:
+                c.execute("INSERT INTO mail_seen VALUES(?,?)", (m, "x"))
+            for row, at in deleted:
+                reposts.remember(c, row, at)
+            c.commit(); c.close()
+            self.assertEqual(ib.main(), 0)
+        return out.getvalue()
+
+    def _tracked_urls(self):
+        with open(self.tracker) as fh:
+            return sorted(r["url"] for r in jr.parse_tracker_rows(fh.read()))
+
+    def test_a_new_job_is_pushed_and_added(self):
+        out = self._run({1: ("<m1@x>", [self._job("900")])})
+        self.assertEqual(self.pushed, [f"{LI}900"])
+        self.assertEqual(self._tracked_urls(), [f"{LI}900"])
+        self.assertNotIn("repost", out)
+
+    def test_a_new_number_for_a_tracked_job_is_listed_not_pushed(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+        out = self._run({1: ("<m1@x>", [self._job("900"),
+                                        self._job("901", title="SRE")])},
+                        tracker=[_li(7, "111", found=today)])
+        self.assertEqual(self.pushed, [f"{LI}901"])
+        self.assertEqual(self._tracked_urls(), [f"{LI}111", f"{LI}901"])
+        # Never dropped from the digest, and the reason is on the row.
+        self.assertIn(f"{LI}900", out)
+        self.assertIn("repost of row #7 in your tracker", out)
+        self.assertIn("1 repost(s) of jobs you already have", out)
+
+    def test_a_new_number_for_a_deleted_job_is_listed_not_pushed(self):
+        at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+        out = self._run({1: ("<m1@x>", [self._job("900")])},
+                        deleted=[(_li(0, "111"), at)])
+        self.assertEqual(self.pushed, [])
+        self.assertEqual(self._tracked_urls(), [])
+        self.assertIn(f"{LI}900", out)
+        self.assertIn(f"repost of a job you deleted on {at[:10]}", out)
+
+    def test_a_deleted_job_comes_back_after_the_window(self):
+        old = (datetime.now() - timedelta(days=61)).strftime("%Y-%m-%dT%H:%M:%S")
+        self._run({1: ("<m1@x>", [self._job("900")])},
+                  deleted=[(_li(0, "111"), old)])
+        self.assertEqual(self.pushed, [f"{LI}900"])
+        self.assertEqual(self._tracked_urls(), [f"{LI}900"])
+
+    def test_a_tracked_job_lets_go_after_the_window(self):
+        old = (datetime.now() - timedelta(days=61)).date().isoformat()
+        self._run({1: ("<m1@x>", [self._job("900")])},
+                  tracker=[_li(7, "111", found=old)])
+        self.assertEqual(self.pushed, [f"{LI}900"])
+        self.assertEqual(self._tracked_urls(), [f"{LI}111", f"{LI}900"])
+
+    def test_a_copy_that_would_not_be_pushed_cannot_hold_its_twin_back(self):
+        """900 has been in the mail for ten days, so it is listed and not
+        pushed. 901 is the same job under a new number, and nothing has it:
+        no tracker row, no deletion. Merging 901 into 900 would leave the job
+        pushed by neither."""
+        ten = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat(
+            timespec="seconds")
+        c = sqlite3.connect(self.dbp)
+        c.execute("CREATE TABLE IF NOT EXISTS mail_role("
+                  "url TEXT PRIMARY KEY, first_seen TEXT, title TEXT)")
+        c.execute("INSERT INTO mail_role VALUES(?,?,?)",
+                  (f"{LI}900", ten, "DevOps Engineer"))
+        c.commit(); c.close()
+        out = self._run({1: ("<m1@x>", [self._job("900")]),
+                         2: ("<m2@x>", [self._job("901")])})
+        self.assertEqual(self.pushed, [f"{LI}901"])
+        self.assertIn("first mailed to you 10 days ago", out)
+
+    def test_repost_days_is_honoured(self):
+        at = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S")
+        self._run({1: ("<m1@x>", [self._job("900")])},
+                  deleted=[(_li(0, "111"), at)], argv=["--repost-days", "3"])
+        self.assertEqual(self.pushed, [f"{LI}900"])
+
+    def test_two_numbers_for_one_job_in_one_run_are_pushed_once(self):
+        out = self._run({1: ("<m1@x>", [self._job("900")]),
+                         2: ("<m2@x>", [self._job("901"),
+                                        self._job("902", location="Calgary, AB")])})
+        self.assertEqual(len(self.pushed), 2)
+        self.assertEqual(len({u for u in self.pushed}
+                             & {f"{LI}900", f"{LI}901"}), 1)
+        self.assertIn(f"{LI}902", self.pushed)
+        self.assertEqual(len(self._tracked_urls()), 2)
+        # Both copies are still in the digest.
+        self.assertIn(f"{LI}900", out)
+        self.assertIn(f"{LI}901", out)
+        self.assertIn("in this mail — pushed and added once", out)
+
+    def test_a_job_with_no_employer_is_never_held_back(self):
+        today = datetime.now(timezone.utc).date().isoformat()
+        self._run({1: ("<m1@x>", [self._job("900", company=None),
+                                  self._job("901", company=None)])},
+                  tracker=[_li(7, "111", company="Linkedin.com", found=today)])
+        self.assertEqual(sorted(self.pushed), [f"{LI}900", f"{LI}901"])
+
+    def test_a_message_read_before_is_not_downloaded_again(self):
+        mail = {1: ("<old@x>", [self._job("900")]),
+                2: ("<new@x>", [self._job("901", title="SRE")])}
+        self._run(mail, seen_mids=["<old@x>"])
+        self.assertEqual(self.bodies, [2])
+        self.assertEqual(self.pushed, [f"{LI}901"])
+
+    def test_all_downloads_everything(self):
+        mail = {1: ("<old@x>", [self._job("900")])}
+        self._run(mail, seen_mids=["<old@x>"], argv=["--all"])
+        self.assertEqual(self.bodies, [1])
+
+    def test_the_cron_line_and_the_table_are_wired(self):
+        self.assertEqual(self.ib.reposts.DAYS, 60)
+        c = sqlite3.connect(":memory:")
+        c.execute(jr.DISMISSED_JOB_DDL)
+        cols = [r[1] for r in c.execute("PRAGMA table_info(dismissed_job)")]
+        self.assertEqual(cols, ["url", "company", "title", "location",
+                                "source", "at"])
 
 
 if __name__ == "__main__":

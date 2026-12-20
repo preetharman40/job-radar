@@ -23,6 +23,7 @@ python3 serve.py                # web view on :8737
 | `backup.sh` | Daily snapshot of the three unregeneratable files |
 | `board_health.py` | Boards that quietly stopped returning jobs |
 | `reads.py` | When each Workday board was last read in full, from the sweeps themselves |
+| `reposts.py` | Is a mailed job one you already have under a new LinkedIn number? Compares employer, title and location against the tracker, against jobs deleted from it, and against the rest of the run. `--backfill` remembers the deleted jobs an old tracker backup still lists |
 | `verify_tracked.py` | Are the tracked postings still open. linkedin.com and other aggregator hosts are never fetched, so those rows are judged on age alone and labelled `stale` after `AGGREGATOR_STALE_DAYS` (10) — a label, never a deletion |
 | `ratecheck.py` | Did the Workday burst cap hold |
 | `purge_expired.py` | Delete dead postings — keeps anything already applied to |
@@ -46,7 +47,7 @@ python3 serve.py                # web view on :8737
 | `hunt.py` | Workday / SuccessFactors tenants |
 | `agencies.txt` | Curated staffing-firm list, input for `harvest.py` |
 | `canada_employers.py` | Which companies can legally employ you in Canada |
-| `inbox.py` | Job-alert emails over IMAP — reaches what the poller cannot. `--boards` reads ATS tokens out of the links; `--employers` resolves the employer **by name** for LinkedIn mail, which carries no token at all, and vets each board against the title that was mailed. Runs daily 19:52 with `--notify --track --add-employer-boards`. Nothing is ever dropped from its digest; the push alone is deduped — against the tracker and `dismissed`, against jobs you already applied to, against the same employer having posted that title, and against URLs we have carried longer than `--stale-days` (7). Where `--employers` verifies an employer's board, the row's apply link becomes the employer's own ATS URL instead of the unverifiable linkedin.com one, so `verify_tracked` can detect expiry |
+| `inbox.py` | Job-alert emails over IMAP — reaches what the poller cannot. `--boards` reads ATS tokens out of the links; `--employers` resolves the employer **by name** for LinkedIn mail, which carries no token at all, and vets each board against the title that was mailed. Runs daily 19:52 with `--notify --track --add-employer-boards`. Nothing is ever dropped from its digest; the push alone is deduped — against the tracker and `dismissed`, against jobs you already applied to, against the same employer having posted that title, and against URLs we have carried longer than `--stale-days` (7), and against **reposts**: the same employer, title and location as a tracker row or a deleted job, under a new link, for `--repost-days` (60). Mail read on an earlier night is skipped from its Message-ID header without downloading the body. Where `--employers` verifies an employer's board, the row's apply link becomes the employer's own ATS URL instead of the unverifiable linkedin.com one, so `verify_tracked` can detect expiry |
 | `hn.py` | Hacker News "Who is hiring?" |
 | `signals.py` | Funding rounds, before the requisition exists |
 
@@ -75,6 +76,7 @@ private or absent from the owning module's `__all__`.
 | `seen.sqlite3` | Local memory. Delete and re-`--seed` to reset. |
 | `seen.sqlite3` → `pending_jd` | Postings whose description would not load. Held out of `seen`, retried at every poll of their platform, and filed anyway after 24h. `./pending.py` lists them |
 | `seen.sqlite3` → `abroad_no` | US remote postings whose description was read and does not open the role to Canada. Not fetched again for 14 days. Separate from `seen`, which means the radar showed you the posting |
+| `seen.sqlite3` → `dismissed_job` | What each job deleted in the web app **was** — employer, title, location, source, date — beside `dismissed`, which holds only its link. LinkedIn gives a repost a new link, so the link alone let a deleted job straight back in. Read by `inbox.py` through `reposts.py`; forgotten after 60 days |
 | `seen.sqlite3` → `board_reads` | For each Workday board: the last attempt, the last read of any kind, and the last read **in full**. Written by every sweep that polls it. Decides which boards are retried between slots, and feeds the morning check. `./reads.py` prints it |
 | `adapters.IN_LIST` | The six platforms trusted to carry the description in their list response. Selftest measures one live board for each. Rippling, Oracle, Taleo and the `html` board were on this list wrongly until December 2026 and now fetch the description per finalist |
 | `.ntfy_topic` | Push topic — **this string is a password** |

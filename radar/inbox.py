@@ -56,6 +56,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import job_radar as jr  # noqa: E402
 import discover as dc  # noqa: E402
+import reposts  # noqa: E402
 
 CONFIG = os.path.join(HERE, "inbox.json")
 
@@ -974,6 +975,49 @@ def db():
     return c
 
 
+MSGID_PEEK = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+
+
+def already_read(M, ids, seen_ids):
+    """The IMAP ids whose Message-ID is already in `mail_seen`.
+
+    One round trip for the Message-ID header of every message in the window,
+    so a message handled on an earlier night is skipped WITHOUT downloading its
+    body. Before this the run fetched every message whole - a LinkedIn digest
+    is 100-200 kB of HTML - and only then looked at the id: with --days 2 on a
+    nightly run, about half of each night's download was mail already read.
+
+    Anything unclear leaves the message OUT of the result, so it is downloaded
+    and handled exactly as before: a failed command, a reply this cannot
+    parse, a message with no Message-ID. The id is built the same way main()
+    builds it, from the same header through the same parser, so the two
+    cannot disagree about what "seen" means.
+    """
+    if not ids or not seen_ids:
+        return set()
+    try:
+        typ, data = M.fetch(b",".join(ids), MSGID_PEEK)
+    except Exception:
+        return set()
+    if typ != "OK":
+        return set()
+    wanted, skip = set(ids), set()
+    for part in data or ():
+        if not isinstance(part, tuple) or len(part) < 2:
+            continue
+        m = re.match(rb"\s*(\d+)\s+\(", part[0] or b"")
+        if not m or m.group(1) not in wanted:
+            continue
+        try:
+            mid = email.message_from_bytes(
+                part[1] or b"", policy=email.policy.default).get("Message-ID")
+        except Exception:
+            continue
+        if mid and str(mid) in seen_ids:
+            skip.add(m.group(1))
+    return skip
+
+
 def role_ages(conn, rows, now_iso):
     """Stamp each row with how many days we have been seeing its URL."""
     for r in rows:
@@ -1032,6 +1076,15 @@ def main():
     ap.add_argument("--stale-days", type=int, default=7,
                     help="stop pushing a mailed URL we have been seeing for "
                          "this many days (0 disables; digest is unaffected)")
+    # LinkedIn gives a reposted job a new number, so a link comparison calls
+    # it new every time. A mailed job whose employer, title and location match
+    # a tracker row, or a job deleted from the tracker, is listed in the digest
+    # as a repost and held out of the push and the tracker. Both memories let
+    # go after this many days, so a title that comes back months later is a
+    # new opening again. See reposts.py for what this costs.
+    ap.add_argument("--repost-days", type=int, default=reposts.DAYS,
+                    help="how long a tracked or deleted job goes on claiming "
+                         "its reposts (0 = for ever; digest is unaffected)")
     ap.add_argument("--boards", action="store_true",
                     help="also report ATS boards found in the mail")
     ap.add_argument("--add-boards", action="store_true",
@@ -1149,7 +1202,10 @@ def main():
     rows, links, employers = [], set(), {}
     veto_hits = {}
     msgs, now = 0, datetime.now(timezone.utc).isoformat(timespec="seconds")
+    read_before = set() if a.all else already_read(M, ids, seen_ids)
     for i in ids:
+        if i in read_before:
+            continue
         try:
             typ, d = M.fetch(i, "(RFC822)")
             msg = email.message_from_bytes(d[0][1], policy=email.policy.default)
@@ -1278,6 +1334,11 @@ def main():
     # append_to_tracker already dedupes against it, which is why the row was
     # never duplicated while the PUSH fired anyway.
     known = _tracker_urls(conn)
+    # ...but only by LINK, and LinkedIn gives a repost a new one. So the same
+    # question is asked again by employer, title and location, of the tracker
+    # and of the jobs deleted from it.
+    tracker_rows, deleted_rows = reposts.known(
+        conn, jr.TRACKER, datetime.now().date(), a.repost_days)
     fresh = []
     for r in rows:
         nt, mine = _norm(r["title"]), _co_tokens(r.get("company"))
@@ -1296,6 +1357,8 @@ def main():
         # real duplicate. The employer test above is what actually drops them.
         r["maybe_dup"] = bool(same_title)
         r["in_tracker"] = any(u in known for u in urls)
+        r["repost"] = None if r["in_tracker"] else reposts.find(
+            r, tracker_rows, deleted_rows)
         fresh.append(r)
     fresh_urls = {r["url"] for r in fresh}
     # Held out of the push and the tracker write, but still LISTED, so the
@@ -1307,13 +1370,20 @@ def main():
 
     sendable = [r for r in fresh
                 if not r["in_tracker"] and not r.get("applied")
-                and not _stale(r)]
+                and not r["repost"] and not _stale(r)]
+    # One job under two LinkedIn numbers in the same run. Asked only of rows
+    # that were about to be pushed, so every row this holds back has a twin
+    # that IS pushed.
+    twins = {id(r) for r in reposts.merge_run(sendable)}
+    sendable = [r for r in sendable if id(r) not in twins]
+    held = sum(1 for r in fresh if r["repost"]) + len(twins)
 
     rows.sort(key=lambda r: -r["score"])
     L = ["# Inbox — job alert emails",
          f"_{len(rows)} roles from {msgs} new messages · "
          f"{len(fresh)} not already found by the ATS poller · "
          f"{len(sendable)} new to you"
+         + (f" · {held} repost(s) of jobs you already have" if held else "")
          + "".join(f" · {n} vetoed: {name}"
                    for name, n in sorted(veto_hits.items())) + "_", ""]
     sendable_urls = {r["url"] for r in sendable}
@@ -1324,9 +1394,14 @@ def main():
             flag = "  _(already in your tracker — not pushed again)_"
         elif r.get("applied"):
             flag = "  _(you already applied to this one)_"
+        elif r.get("repost"):
+            flag = f"  _({reposts.describe(r['repost'])})_"
         elif _stale(r):
             flag = (f"  _(first mailed to you {r['days_known']} days ago — "
                     f"listed, not pushed)_")
+        elif r.get("same_as"):
+            flag = (f"  _(same job as {r['same_as']} in this mail — "
+                    f"pushed and added once)_")
         elif r.get("maybe_dup"):
             flag = "  _(same title as a job you have already seen — check)_"
         else:

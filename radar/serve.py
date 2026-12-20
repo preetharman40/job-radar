@@ -28,6 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from job_radar import FileLock, atomic_write, DB          # noqa: E402
+from job_radar import parse_tracker_rows                   # noqa: E402
+import reposts                                             # noqa: E402
 
 STATUSES = ["toapply", "applied", "interviewing", "rejected"]
 
@@ -238,6 +240,8 @@ def delete_job(path, url):
         n = _row_num_for(src, url)
         if n is None:
             return False, "job not found"
+        # Read what the job IS before it is gone - employer, title, location.
+        was = next((r for r in parse_tracker_rows(src) if r["num"] == n), None)
         # Drop the table row...
         lines = [l for l in src.split("\n")
                  if not re.match(rf"^\|\s*{n}\s*\|", l)]
@@ -266,7 +270,19 @@ def delete_job(path, url):
         c.execute("INSERT OR REPLACE INTO dismissed VALUES(?,?)",
                   (url, time.strftime("%Y-%m-%dT%H:%M:%S")))
         c.execute("DELETE FROM tracked_live WHERE url = ?", (url,))
-        c.commit(); c.close()
+        c.commit()
+        # And what the job was, so its repost under a new LinkedIn number is
+        # recognised (reposts.py). After the commit above and in its own try:
+        # the link is what stops the same posting returning, and nothing here
+        # may undo that.
+        try:
+            if was:
+                reposts.remember(c, {**was, "url": url},
+                                 time.strftime("%Y-%m-%dT%H:%M:%S"))
+                c.commit()
+        except Exception:
+            pass
+        c.close()
     except Exception:
         pass
     return True, "deleted"

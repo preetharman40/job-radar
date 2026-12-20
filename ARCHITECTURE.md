@@ -4386,3 +4386,48 @@ Cloudflare refuses on every request is refused three more times a day. The
 gain is for the common case, where a board is refused in one wave and answers
 in the next. Nights are unchanged: no lane runs between 19:37 and 07:07, so a
 board refused at 19:00 still waits twelve hours.
+
+## LinkedIn reposts: a job is not its link (2026-12-20)
+
+The request was "our tool must check if we already have that job in our
+tracker", and the mail lane already did - by link, in five places. That was
+the hole. LinkedIn gives a reposted job a new number, so every one of those
+checks called it new. Measured on the tracker as it stood that morning: 249 of
+542 rows came from LinkedIn mail, and 41 of them repeated a company and title
+already in the file.
+
+The tracker's own guard could not catch them, and for a good reason.
+`find_tracker_dupe` lets a same-source repeat through on purpose, because one
+ATS board listing a title twice is two reqs (TMX opened three "DevOps Analyst"
+reqs in a day). A LinkedIn repost is exactly a same-source repeat. The rule is
+right for boards and wrong for a publisher that renumbers, so it was left
+alone and the mail lane got its own check, in `reposts.py`.
+
+Three decisions worth keeping:
+
+- **Location is compared more strictly inside one publisher than between
+  two.** Between publishers a vague "Canada" matches any city, because two
+  channels describe one req differently. One publisher describes it the same
+  way each time, so there "Canada" against "Toronto, ON" is two jobs. Replayed
+  over the 41: 28 are reposts, 13 name a different place and stay separate.
+- **Deleting has to remember the job, not the link.** `dismissed` held the
+  URL, so a deleted job came back under its next number. `dismissed_job` holds
+  employer, title, location, source and date, written by the web app at delete
+  time. The 280 rows deleted that morning were backfilled from the backup
+  taken before the delete.
+- **The in-run merge only looks at rows that were about to be pushed.** Two
+  numbers for one job in the same night are pushed once. If the merge ran over
+  every row, a copy that is listed-but-not-pushed (carried for a week, say)
+  could absorb a fresh copy and the job would be pushed by neither.
+
+What it costs: an employer that really opens a second req with the same title
+in the same place has it held back as a repost of the first. It is still in
+the digest, flagged with the row or the deletion it matched, and both memories
+let go after 60 days.
+
+The same change stopped the nightly run downloading mail it had already
+handled. It used to fetch every message whole and then look at the
+Message-ID; it now asks for that one header for the whole window in a single
+command and skips the bodies it has seen. Anything unclear - a failed command,
+a reply it cannot parse, a message with no Message-ID - is downloaded as
+before.
