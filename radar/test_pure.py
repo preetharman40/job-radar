@@ -4688,7 +4688,7 @@ class TestScopedCompanyAndRemoteAbroad(unittest.TestCase):
     def _wire(self, pages):
         self.urls = []
 
-        def req(url):
+        def req(url, cond=False):
             self.urls.append(url)
             for key, rows in pages.items():
                 if key in url:
@@ -5227,6 +5227,36 @@ class TestBoardHealthOnAFreshDatabase(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.bh.main()
         self.assertEqual((self._boards(), asked), (["greenhouse/ok"], ["ok"]))
+
+    def test_a_board_not_asked_keeps_its_counters(self):
+        """The host asked for quiet, so the board was never asked. That says
+        nothing about the board: three such mornings must not add up to a
+        "dead board" alert."""
+        self._seed(["greenhouse/ok"])
+        with open(self.tgt, "w") as fh:
+            json.dump({"greenhouse": ["ok"]}, fh)
+        c = sqlite3.connect(self.db)
+        before = c.execute("SELECT * FROM board_health").fetchall()
+        c.close()
+
+        def quiet(tok):
+            raise fc.BackingOff("boards-api.greenhouse.io", time.time() + 600,
+                                "HTTP 429, Retry-After 600s")
+        self.bh.adapters.ADAPTERS = {"greenhouse": quiet}
+        self.bh.jr.ntfy_topic = lambda: None
+        sys.argv = ["board_health.py", "--workers", "1"]
+        for _ in range(self.bh.ERRORS_BEFORE_ALERT + 1):
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                self.assertEqual(self.bh.main(), 0)
+        out = buf.getvalue()
+        c = sqlite3.connect(self.db)
+        self.assertEqual(c.execute("SELECT * FROM board_health").fetchall(),
+                         before)
+        c.close()
+        self.assertIn("greenhouse: 1 boards NOT sampled", out)
+        self.assertIn("sampled 0 boards · 0 fetch errors", out)
+        self.assertEqual(self.bh.sample(("greenhouse", "ok", quiet)),
+                         ("greenhouse", "ok", None, self.bh.NOT_ASKED, None))
 
     def test_a_missing_sweeps_table_reports_rather_than_crashes(self):
         with open(self.tgt, "w") as fh:
@@ -5982,6 +6012,7 @@ class TestNoRetryOn4xx(unittest.TestCase):
         try:
             for code, want in ((429, 1), (500, 3)):
                 calls.clear()
+                self.fc.forget_backoff()
                 urllib.request.urlopen = fake(code)
                 with self.assertRaises(urllib.error.HTTPError):
                     self.fc.req("http://x", {"a": 1})
@@ -6023,6 +6054,7 @@ class TestCloudflareChallengeIsRecorded(unittest.TestCase):
         keep = urllib.request.urlopen
         keep_sleep, time.sleep = time.sleep, lambda *_: None
         urllib.request.urlopen = open_
+        self.fc.forget_backoff()
         try:
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 self.fc.req("http://x", {"a": 1})
@@ -7076,9 +7108,12 @@ class TestDigestFooterSeparatesChallengeFromDeath(unittest.TestCase):
             cls.src = fh.read()
 
     def test_the_footer_splits_on_the_cloudflare_marker(self):
-        self.assertIn("challenged = [e for e in errors if CF_MITIGATED in e]",
-                      self.src)
-        self.assertIn("dead = [e for e in errors if CF_MITIGATED not in e]",
+        ch = "- workday/RBC: HTTPError HTTP Error 429: Too Many Requests (cf-mitigated: challenge)"
+        slow = "- greenhouse/acme: HTTPError HTTP Error 429: Too Many Requests"
+        gone = "- greenhouse/goose: HTTPError HTTP Error 404: Not Found"
+        self.assertEqual(jr.split_errors([ch, slow, gone]),
+                         ([gone], [ch], [slow]))
+        self.assertIn("dead, challenged, slowed = split_errors(errors)",
                       self.src)
 
     def test_only_genuinely_dead_boards_get_the_prune_instruction(self):
@@ -7099,7 +7134,7 @@ class TestDigestFooterSeparatesChallengeFromDeath(unittest.TestCase):
     def test_the_marker_comes_from_fetchcore_not_a_literal(self):
         """fetchcore owns the header name and req() is what stamps it onto the
         error. A second copy of the string here would drift."""
-        self.assertIn("from fetchcore import CF_MITIGATED", self.src)
+        self.assertRegex(self.src, r"from fetchcore import [^\n]*\bCF_MITIGATED\b")
         self.assertEqual(fc.CF_MITIGATED, "cf-mitigated")
 
     def test_board_health_and_the_digest_agree_on_the_marker(self):
@@ -8387,6 +8422,573 @@ class TestMailRunHoldsRepostsBack(unittest.TestCase):
         cols = [r[1] for r in c.execute("PRAGMA table_info(dismissed_job)")]
         self.assertEqual(cols, ["url", "company", "title", "location",
                                 "source", "at"])
+
+
+class _Wire:
+    """A fake urllib.request.urlopen: a list of scripted answers, and a record
+    of every request that was actually sent."""
+
+    class _Resp:
+        def __init__(self, body, headers):
+            self._b, self.headers = body, _Hdrs(headers)
+
+        def read(self): return self._b
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def __init__(self, *answers):
+        self.answers, self.sent = list(answers), []
+
+    def __call__(self, r, timeout=None):
+        self.sent.append(r)
+        kind, a, b = self.answers.pop(0) if len(self.answers) > 1 \
+            else self.answers[0]
+        if kind == "ok":
+            return self._Resp(json.dumps(a).encode(), b or {})
+        if kind == "raw":
+            return self._Resp(a, b or {})
+        raise urllib.error.HTTPError(r.full_url, a, "nope", _Hdrs(b or {}),
+                                     None)
+
+    def header(self, i, name):
+        return dict((k.lower(), v) for k, v in self.sent[i].header_items()
+                    ).get(name.lower())
+
+
+def ok(data=None, **headers):
+    return ("ok", {} if data is None else data, headers)
+
+
+def err(code, **headers):
+    return ("err", code, {k.replace("_", "-"): v for k, v in headers.items()})
+
+
+class _FetchCase(unittest.TestCase):
+    """A private fetchcore, a fake wire, and a clock that can be moved."""
+
+    def setUp(self):
+        self.fc = _mod(f"fc_{type(self).__name__}_{self._testMethodName}",
+                       "fetchcore.py")
+        self.tmp = tempfile.mkdtemp()
+        self.now = [1_800_000_000.0]
+        p = unittest.mock.patch
+        self._patches = [
+            p.object(time, "sleep", lambda *_: None),
+            p.object(time, "time", lambda: self.now[0])]
+        for x in self._patches:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def wire(self, *answers):
+        w = _Wire(*answers)
+        x = unittest.mock.patch.object(urllib.request, "urlopen", w)
+        x.start()
+        self.addCleanup(x.stop)
+        return w
+
+
+G = "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=false"
+G2 = "https://boards-api.greenhouse.io/v1/boards/other/jobs?content=false"
+LV = "https://api.lever.co/v0/postings/acme?mode=json"
+
+
+class TestBackingOffWhenAskedToSlowDown(_FetchCase):
+    """A real 429 closes the HOST, for as long as it asked.
+
+    Until 2026-12-21 the request that was refused was not sent again, and
+    every other request to the same host was - the rest of the burst, and the
+    whole burst again five minutes later.
+    """
+
+    def test_one_429_stops_every_later_request_to_that_host(self):
+        w = self.wire(err(429), ok())
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        with self.assertRaises(self.fc.BackingOff) as cm:
+            self.fc.req(G2)
+        self.assertEqual(len(w.sent), 1, "the second request must not be sent")
+        self.assertEqual(cm.exception.host, "boards-api.greenhouse.io")
+        with self.assertRaises(self.fc.BackingOff):
+            self.fc.get_text(G2)
+        self.assertEqual(len(w.sent), 1)
+        # Another host is none of its business.
+        self.assertEqual(self.fc.req(LV), {})
+        self.assertEqual(len(w.sent), 2)
+
+    def test_get_text_starts_a_wait_too(self):
+        w = self.wire(err(429))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.get_text(G)
+        with self.assertRaises(self.fc.BackingOff):
+            self.fc.req(G2)
+        self.assertEqual(len(w.sent), 1)
+
+    def test_the_wait_is_what_the_server_asked_for(self):
+        for headers, want, why in (
+                ({"Retry_After": "600"}, 600, "Retry-After 600s"),
+                ({"Retry_After": "5"}, self.fc.BACKOFF_FLOOR, "Retry-After 5s"),
+                ({"Retry_After": "999999"}, self.fc.BACKOFF_MAX, "Retry-After"),
+                ({}, self.fc.BACKOFF_FIRST, "no Retry-After"),
+                ({"Retry_After": "soon"}, self.fc.BACKOFF_FIRST,
+                 "no Retry-After")):
+            with self.subTest(headers=headers):
+                self.fc.forget_backoff()
+                self.wire(err(429, **headers))
+                with self.assertRaises(urllib.error.HTTPError):
+                    self.fc.req(G)
+                (e,) = self.fc.backing_off().values()
+                self.assertEqual(e["until"] - self.now[0], want)
+                self.assertIn(why, e["why"])
+
+    def test_retry_after_reads_both_spellings(self):
+        f, now = self.fc.retry_after, self.now[0]
+        self.assertEqual(f({"Retry-After": "120"}), 120)
+        self.assertEqual(f({"Retry-After": " 7 "}), 7)
+        stamp = time.strftime("%a, %d %b %Y %H:%M:%S GMT",
+                              time.gmtime(now + 300))
+        self.assertEqual(f({"Retry-After": stamp}), 300)
+        past = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(now - 9))
+        self.assertEqual(f({"Retry-After": past}), 0)
+        for none in ({}, {"Retry-After": ""}, {"Retry-After": "soon"},
+                     {"Retry-After": "-5"}, None):
+            self.assertIsNone(f(none))
+
+    def test_a_bot_challenge_is_not_a_request_for_quiet(self):
+        """Workday's challenge arrives as a 429 and waiting does not clear it.
+        Backing off would blind 59 tenants that are read between waves."""
+        w = self.wire(err(429, cf_mitigated="challenge"))
+        for call in (self.fc.req, self.fc.get_text):
+            with self.assertRaises(urllib.error.HTTPError):
+                call(G)
+        self.assertEqual(self.fc.backing_off(), {})
+        self.assertEqual(len(w.sent), 2)
+
+    def test_other_errors_do_not_start_a_wait(self):
+        for code in (403, 404, 500, 503):
+            self.wire(err(code))
+            with self.assertRaises(urllib.error.HTTPError):
+                self.fc.req(G)
+            self.assertEqual(self.fc.backing_off(), {}, code)
+
+    def test_the_rest_of_a_burst_does_not_lengthen_the_wait(self):
+        """24 workers are mid-burst when the first 429 lands, and each of
+        their requests is refused too. One request for quiet, not 24."""
+        self.wire(err(429))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        first = self.fc.backing_off()
+        self.now[0] += 2
+        self.fc._refused(G2, urllib.error.HTTPError(G2, 429, "x", _Hdrs({}),
+                                                    None))
+        self.assertEqual(self.fc.backing_off(), first)
+
+    def test_the_first_answer_after_the_wait_ends_it(self):
+        w = self.wire(err(429), ok({"jobs": [1]}), ok())
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        self.now[0] += self.fc.BACKOFF_FIRST - 1
+        with self.assertRaises(self.fc.BackingOff):
+            self.fc.req(G)
+        self.now[0] += 2
+        self.assertEqual(self.fc.req(G), {"jobs": [1]})
+        self.assertEqual(self.fc.backing_off(), {})
+        self.assertEqual(self.fc._BO, {})
+        self.assertEqual(len(w.sent), 2)
+
+    def test_refused_again_straight_after_a_wait_doubles_it(self):
+        self.wire(err(429))
+        waits = []
+        for _ in range(7):
+            with self.assertRaises(urllib.error.HTTPError):
+                self.fc.req(G)
+            (e,) = self.fc.backing_off().values()
+            waits.append(int(e["until"] - self.now[0]))
+            self.now[0] = e["until"] + 1
+        first = self.fc.BACKOFF_FIRST
+        self.assertEqual(waits, [first, first * 2, first * 4, first * 8,
+                                 first * 16, self.fc.BACKOFF_MAX,
+                                 self.fc.BACKOFF_MAX])
+
+    def test_a_wait_that_ended_long_ago_is_not_a_repeat(self):
+        self.wire(err(429))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        self.now[0] += self.fc.BACKOFF_FIRST + self.fc.BACKOFF_MAX + 5
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        (e,) = self.fc.backing_off().values()
+        self.assertEqual((e["step"], e["until"] - self.now[0]),
+                         (1, self.fc.BACKOFF_FIRST))
+
+    def test_the_message_is_not_counted_as_a_refusal(self):
+        """ratecheck counts 429 lines. A request that was never sent is not
+        one, and must not read like one."""
+        rc = _mod("rc_bo", "ratecheck.py")
+        msg = str(self.fc.BackingOff("api.lever.co", self.now[0] + 60,
+                                     "HTTP 429, Retry-After 60s"))
+        line = f"- lever/acme: BackingOff {msg}"
+        self.assertIn("api.lever.co", msg)
+        self.assertNotRegex(line, rc.HTTP_429)
+
+    # ---- shared between lanes ---------------------------------------------
+    def test_nothing_is_written_unless_a_file_is_named(self):
+        self.wire(err(429))
+        keep = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            with self.assertRaises(urllib.error.HTTPError):
+                self.fc.req(G)
+        finally:
+            os.chdir(keep)
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertIsNone(self.fc._BO_FILE[0])
+
+    def test_one_lane_honours_a_wait_another_lane_was_given(self):
+        path = os.path.join(self.tmp, ".backoff.json")
+        self.fc.share_backoff(path)
+        self.wire(err(429, Retry_After="900"))
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G)
+        other = _mod("fc_other_lane", "fetchcore.py")
+        other.share_backoff(path)
+        w = self.wire(ok())
+        with self.assertRaises(other.BackingOff):
+            other.req(G2)
+        self.assertEqual(w.sent, [])
+        # ...and the first answer after the wait takes it out of the file.
+        self.now[0] += 901
+        self.assertEqual(other.req(G2), {})
+        with open(path) as fh:
+            self.assertEqual(json.load(fh), {})
+        self.assertEqual(os.listdir(self.tmp), [".backoff.json"])
+
+    def test_two_lanes_writing_about_two_hosts_keep_both(self):
+        path = os.path.join(self.tmp, ".backoff.json")
+        a, b = self.fc, _mod("fc_lane_b", "fetchcore.py")
+        a.share_backoff(path)
+        b.share_backoff(path)
+        self.wire(err(429))
+        with self.assertRaises(urllib.error.HTTPError):
+            a.req(G)
+        with self.assertRaises(urllib.error.HTTPError):
+            b.req(LV)
+        with open(path) as fh:
+            self.assertEqual(sorted(json.load(fh)),
+                             ["api.lever.co", "boards-api.greenhouse.io"])
+
+    def test_a_damaged_file_blinds_nothing(self):
+        path = os.path.join(self.tmp, ".backoff.json")
+        for text in ("{not json", "[]", '"x"', ""):
+            with open(path, "w") as fh:
+                fh.write(text)
+            self.fc.forget_backoff()
+            self.fc.share_backoff(path)
+            self.assertEqual(self.fc.backing_off(), {}, text)
+        with open(path, "w") as fh:
+            json.dump({"bad.example": {"until": "tomorrow"},
+                       "worse.example": 7,
+                       "good.example": {"until": self.now[0] + 60, "step": 1,
+                                        "why": "w"}}, fh)
+        self.fc.share_backoff(path)
+        self.assertEqual(list(self.fc.backing_off()), ["good.example"])
+        self.fc.share_backoff(os.path.join(self.tmp, "missing.json"))
+
+
+class TestConditionalRequests(_FetchCase):
+    """An unchanged board is not downloaded again.
+
+    Measured 2026-12-21: Greenhouse, Lever and SmartRecruiters each send an
+    ETag and each answer 304 with no body when it is sent back - against
+    293 kB for one Lever board, every five minutes.
+    """
+
+    BODY = {"jobs": [{"id": 1, "title": "DevOps Engineer"}]}
+
+    def cache(self):
+        d = os.path.join(self.tmp, "cache")
+        self.fc.use_cache(d)
+        return d
+
+    def test_it_is_off_unless_a_directory_is_named(self):
+        w = self.wire(ok(self.BODY, ETag='W/"a"'))
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertIsNone(w.header(1, "If-None-Match"))
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assertEqual(self.fc.COND, {})
+
+    def test_the_second_read_is_conditional_and_a_304_returns_the_copy(self):
+        self.cache()
+        w = self.wire(ok(self.BODY, ETag='W/"a"'), err(304))
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertIsNone(w.header(0, "If-None-Match"))
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertEqual(w.header(1, "If-None-Match"), 'W/"a"')
+        self.assertEqual(len(w.sent), 2)
+        host = "boards-api.greenhouse.io"
+        self.assertEqual(dict(self.fc.COND), {(host, "downloaded"): 1,
+                                              (host, "unchanged"): 1})
+
+    def test_a_changed_board_replaces_the_copy(self):
+        self.cache()
+        new = {"jobs": []}
+        w = self.wire(ok(self.BODY, ETag='W/"a"'), ok(new, ETag='W/"b"'),
+                      err(304))
+        self.fc.req(G, cond=True)
+        self.assertEqual(self.fc.req(G, cond=True), new)
+        self.assertEqual(self.fc.req(G, cond=True), new)
+        self.assertEqual(w.header(2, "If-None-Match"), 'W/"b"')
+
+    def test_only_a_request_that_asks_is_conditional(self):
+        self.cache()
+        w = self.wire(ok(self.BODY, ETag='W/"a"'))
+        self.fc.req(G, cond=True)
+        self.fc.req(G)                              # a plain read
+        self.fc.req(G, {"q": 1}, cond=True)         # a POST
+        self.fc.req(G2, cond=True)                  # another URL
+        for i in (1, 2, 3):
+            self.assertIsNone(w.header(i, "If-None-Match"), i)
+
+    def test_no_etag_means_nothing_is_kept(self):
+        d = self.cache()
+        w = self.wire(ok(self.BODY))
+        self.fc.req(G, cond=True)
+        self.fc.req(G, cond=True)
+        self.assertEqual(os.listdir(d), [])
+        self.assertIsNone(w.header(1, "If-None-Match"))
+
+    def test_every_board_is_downloaded_whole_at_least_every_six_hours(self):
+        """Whatever the server says about it. A cache that could answer 304
+        for ever would be a way to stop seeing a board without noticing."""
+        self.cache()
+        w = self.wire(ok(self.BODY, ETag='W/"a"'))
+        self.fc.req(G, cond=True)
+        self.now[0] += self.fc.CACHE_MAX_AGE - 1
+        self.fc.req(G, cond=True)
+        self.assertEqual(w.header(1, "If-None-Match"), 'W/"a"')
+        self.now[0] += self.fc.CACHE_MAX_AGE + 2
+        self.fc.req(G, cond=True)
+        self.assertIsNone(w.header(2, "If-None-Match"))
+        self.assertEqual(self.fc.CACHE_MAX_AGE, 6 * 3600)
+
+    def _damage(self, d, **change):
+        (name,) = os.listdir(d)
+        path = os.path.join(d, name)
+        with gzip.open(path, "rt") as fh:
+            e = json.load(fh)
+        e.update(change)
+        with gzip.open(path, "wt") as fh:
+            json.dump(e, fh)
+        return path
+
+    def test_a_304_for_a_copy_that_will_not_parse_is_asked_again_plainly(self):
+        d = self.cache()
+        w = self.wire(ok(self.BODY, ETag='W/"a"'), err(304),
+                      ok(self.BODY, ETag='W/"a"'))
+        self.fc.req(G, cond=True)
+        path = self._damage(d, body="{truncated")
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertEqual(len(w.sent), 3)
+        self.assertEqual(w.header(1, "If-None-Match"), 'W/"a"')
+        self.assertIsNone(w.header(2, "If-None-Match"))
+        self.assertFalse(os.path.exists(path))
+
+    def test_a_copy_that_cannot_be_trusted_is_not_offered(self):
+        for change in ({"url": G2}, {"etag": ""}, {"body": None},
+                       {"at": "yesterday"}):
+            with self.subTest(change=change):
+                d = os.path.join(self.tmp, f"c{len(os.listdir(self.tmp))}")
+                self.fc.use_cache(d)
+                w = self.wire(ok(self.BODY, ETag='W/"a"'))
+                self.fc.req(G, cond=True)
+                self._damage(d, **change)
+                self.fc.req(G, cond=True)
+                self.assertIsNone(w.header(1, "If-None-Match"))
+        # Not gzip at all.
+        d = self.cache()
+        w = self.wire(ok(self.BODY, ETag='W/"a"'))
+        self.fc.req(G, cond=True)
+        (name,) = os.listdir(d)
+        with open(os.path.join(d, name), "wb") as fh:
+            fh.write(b"not gzip")
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertIsNone(w.header(1, "If-None-Match"))
+
+    def test_a_304_ends_a_wait_like_any_other_answer(self):
+        self.cache()
+        self.wire(ok(self.BODY, ETag='W/"a"'), err(429), err(304))
+        self.fc.req(G, cond=True)
+        with self.assertRaises(urllib.error.HTTPError):
+            self.fc.req(G, cond=True)
+        self.now[0] += self.fc.BACKOFF_FIRST + 1
+        self.assertEqual(self.fc.req(G, cond=True), self.BODY)
+        self.assertEqual(self.fc._BO, {})
+
+    def test_copies_of_boards_no_longer_polled_are_pruned(self):
+        d = self.cache()
+        self.wire(ok(self.BODY, ETag='W/"a"'))
+        self.fc.req(G, cond=True)
+        self.fc.req(G2, cond=True)
+        old = os.path.join(d, sorted(os.listdir(d))[0])
+        stale = self.now[0] - 8 * 86400
+        os.utime(old, (stale, stale))
+        for p in os.listdir(d):
+            if os.path.join(d, p) != old:
+                os.utime(os.path.join(d, p), (self.now[0], self.now[0]))
+        self.assertEqual(self.fc.prune_cache(), 1)
+        self.assertEqual(len(os.listdir(d)), 1)
+        self.assertFalse(os.path.exists(old))
+        self.assertEqual(self.fc.prune_cache(), 0)
+
+    def test_the_three_adapters_ask_conditionally_for_the_listing_only(self):
+        seen = []
+
+        def req(url, cond=False):
+            seen.append((url.split("/")[2], cond))
+            return {"content": [], "jobs": []} if "lever" not in url else []
+        G_, L_, S_ = adapters.greenhouse, adapters.lever, adapters.smartrecruiters
+        keep = (G_.req, L_.req, S_.req)
+        G_.req = L_.req = S_.req = req
+        try:
+            G_.fetch_greenhouse("acme")
+            L_.fetch_lever("acme")
+            S_.fetch_smartrecruiters("acme")
+            j = {"blob": ""}
+            G_.hydrate(j, ("greenhouse", "acme", 1))
+        finally:
+            G_.req, L_.req, S_.req = keep
+        self.assertEqual(seen, [("boards-api.greenhouse.io", True),
+                                ("api.lever.co", True),
+                                ("api.smartrecruiters.com", True),
+                                ("boards-api.greenhouse.io", False)])
+
+
+class TestTheSweepSaysWhatTheHostsToldIt(unittest.TestCase):
+    """Back-off and unchanged boards in the digest footer. No network."""
+
+    def sweep(self, fetch, boards=("A", "B", "C")):
+        d = tempfile.mkdtemp()
+        tpath = os.path.join(d, "targets.json")
+        with open(tpath, "w") as fh:
+            json.dump({"fake": list(boards), "devops_vendors": []}, fh)
+        keep = (jr.DB, jr.TARGETS, sys.argv)
+        adapters.ADAPTERS["fake"] = fetch
+        try:
+            jr.DB, jr.TARGETS = os.path.join(d, "t.sqlite3"), tpath
+            sys.argv = ["job_radar.py", "--targets", tpath, "--min-score", "0"]
+            with contextlib.redirect_stdout(io.StringIO()) as buf, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                jr.main()
+        finally:
+            adapters.ADAPTERS.pop("fake", None)
+            jr.DB, jr.TARGETS, sys.argv = keep
+        return buf.getvalue()
+
+    def setUp(self):
+        fc.forget_backoff()
+        fc.COND.clear()
+        self.addCleanup(fc.forget_backoff)
+        self.addCleanup(fc.COND.clear)
+
+    def test_boards_not_asked_are_one_line_not_one_error_each(self):
+        until = time.time() + 600
+
+        def fetch(tok):
+            if tok == "A":
+                raise urllib.error.HTTPError("u", 429, "Too Many Requests",
+                                             _Hdrs({}), None)
+            raise fc.BackingOff("api.fake.example", until, "HTTP 429, "
+                                "Retry-After 600s")
+        with unittest.mock.patch.object(
+                fc, "backing_off", lambda now=None: {"api.fake.example": {
+                    "until": until, "step": 1,
+                    "why": "HTTP 429, Retry-After 600s"}}):
+            out = self.sweep(fetch)
+        self.assertIn("Asked to slow down", out)
+        self.assertIn("- api.fake.example: 2 boards not read this run, "
+                      "asking again after "
+                      + time.strftime("%H:%M", time.localtime(until))
+                      + " (HTTP 429, Retry-After 600s)", out)
+        self.assertNotIn("BackingOff", out)
+        # The board that took the 429 is named, and not as a dead board.
+        self.assertIn("Refused with HTTP 429", out)
+        self.assertIn("- fake/A: HTTPError HTTP Error 429", out)
+        self.assertNotIn("Dead boards", out)
+
+    def test_a_quiet_run_says_nothing_about_any_of_it(self):
+        out = self.sweep(lambda tok: [])
+        for words in ("Asked to slow down", "Refused with HTTP 429",
+                      "Unchanged since the last read"):
+            self.assertNotIn(words, out)
+
+    def test_slow_down_lines(self):
+        self.assertEqual(jr.slow_down_lines({}, {}), [])
+        at = time.mktime((2026, 12, 21, 14, 35, 0, 0, 0, -1))
+        got = jr.slow_down_lines(
+            {"a.example": {"until": at, "step": 3, "why": "HTTP 429, no "
+                           "Retry-After"},
+             "b.example": {"until": at, "step": 1, "why": ""}},
+            {"a.example": 201, "c.example": 4})
+        self.assertIn("do NOT prune", got[1])
+        self.assertEqual(got[2:], [
+            "- a.example: 201 boards not read this run, asking again after "
+            "14:35 (HTTP 429, no Retry-After), refused 3 times running",
+            # A wait that began on this run's last request skipped nothing
+            # yet, and is still said.
+            "- b.example: 0 boards not read this run, asking again after "
+            "14:35",
+            "- c.example: 4 boards not read this run, asking again after "
+            "the wait has just ended"])
+
+    def test_unchanged_lines(self):
+        self.assertEqual(jr.unchanged_lines({}), [])
+        import collections
+        c = collections.Counter({("g.example", "unchanged"): 180,
+                                 ("g.example", "downloaded"): 21,
+                                 ("l.example", "downloaded"): 5})
+        got = jr.unchanged_lines(c)
+        self.assertEqual(got[1], "**Unchanged since the last read, so not "
+                         "downloaded again:** g.example 180 of 201 · "
+                         "l.example 0 of 5")
+
+    def test_the_sweep_reports_the_conditional_requests(self):
+        fc.COND["g.example", "unchanged"] += 2
+        fc.COND["g.example", "downloaded"] += 1
+        self.assertIn("g.example 2 of 3", self.sweep(lambda tok: []))
+
+    def test_only_the_command_line_shares_state_with_the_real_lanes(self):
+        """main() is driven by tests with fake adapters. If it named the real
+        files, a faked 429 would close a real host for the real lanes."""
+        with open(os.path.join(HERE, "job_radar.py")) as fh:
+            src = fh.read()
+        body, tail = src.split('\nif __name__ == "__main__":\n')
+        self.assertIn("share_http_state()", tail)
+        self.assertEqual(body.count("share_http_state()"), 1)   # its def
+        self.assertNotIn("share_backoff(", body.split("def share_http_state")[0])
+        self.assertNotIn("use_cache(", body.split("def share_http_state")[0])
+        with open(os.path.join(HERE, "board_health.py")) as fh:
+            bh = fh.read()
+        body, tail = bh.split('\nif __name__ == "__main__":\n')
+        self.assertIn("fetchcore.share_backoff(jr.BACKOFF_FILE)", tail)
+        self.assertNotIn("share_backoff", body)
+        self.assertEqual(os.path.dirname(jr.BACKOFF_FILE), HERE)
+        self.assertEqual(os.path.dirname(jr.HTTP_CACHE), HERE)
+        # The sweep that just ran named neither.
+        self.assertEqual(fc.shared_state(), (None, None))
+
+    def test_share_http_state_names_both_and_prunes(self):
+        d = tempfile.mkdtemp()
+        calls = []
+        P = unittest.mock.patch.object
+        with P(jr, "BACKOFF_FILE", os.path.join(d, "b.json")), \
+                P(jr, "HTTP_CACHE", os.path.join(d, "cache")), \
+                P(fc, "share_backoff", lambda p: calls.append(("bo", p))), \
+                P(fc, "use_cache", lambda p: calls.append(("cache", p))), \
+                P(fc, "prune_cache", lambda: calls.append(("prune",))):
+            jr.share_http_state()
+        self.assertEqual(calls, [("bo", os.path.join(d, "b.json")),
+                                 ("cache", os.path.join(d, "cache")),
+                                 ("prune",)])
 
 
 if __name__ == "__main__":

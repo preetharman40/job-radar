@@ -88,12 +88,12 @@
     "zscaler"
   ],
   "greenhouse": [
+    "appnovation",
     "beyondtrust",
     "braze",
     "canonical",
     "capco",
     "catonetworks",
-    "censys",
     "chainguard",
     "clutch",
     "contactmonkey",
@@ -114,6 +114,7 @@
     "pagerduty",
     "stackadapt",
     "stripe",
+    "strivecapitalcorporation",
     "tailscale",
     "tanium",
     "tenstorrent",
@@ -143,22 +144,21 @@
     "cohere",
     "docker",
     "elevenlabs",
+    "klue",
     "lightspeedhq",
     "maintainx",
+    "nylas",
     "opslevel",
     "redis",
     "safe",
     "sophos",
-    "sovra",
     "supabase",
-    "telus-digital",
-    "kev-group"
+    "telus-digital"
   ],
   "recruitee": [],
   "rippling": [
     "nesto",
-    "pythian",
-    "rentsync_careers"
+    "pythian"
   ],
   "workable": [
     "borrowell",
@@ -180,8 +180,10 @@
     "ServiceNow",
     "Ubisoft2"
   ],
-  "breezy": [
-    "auctria"
+  "breezy": [],
+  "bamboohr": [
+    "opalrt",
+    "euna"
   ],
   "workday": [],
   "phenom": [
@@ -252,7 +254,12 @@
       "name": "City of Calgary",
       "url": "https://www.calgary.ca/careers.html",
       "link_re": "recruiting\\.calgary\\.ca",
-      "default_location": "Calgary, AB"
+      "default_location": "Calgary, AB",
+      "description": {
+        "start": "id=HRS_SCH_PSTDSC_DESCRLONG\\$\\d+\\s*>",
+        "end": "<div[^>]*id='win0div\\$ICField",
+        "cookies": true
+      }
     }
   ],
   "taleo": [],

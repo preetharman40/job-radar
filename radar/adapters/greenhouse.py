@@ -8,7 +8,8 @@ from fetchcore import days_ago, job, req, strip_html
 
 
 def fetch_greenhouse(tok):
-    d = req(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs?content=false")
+    d = req(f"https://boards-api.greenhouse.io/v1/boards/{tok}/jobs?content=false",
+            cond=True)
     out = []
     for j in d.get("jobs", []):
         loc = (j.get("location") or {}).get("name", "")

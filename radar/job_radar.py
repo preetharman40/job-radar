@@ -52,7 +52,8 @@ if HERE not in sys.path:
 
 import adapters                                                   # noqa: E402
 from adapters import ADAPTERS, WD_READS, WD_TERMS, WD_TRUNCATED   # noqa: E402
-from fetchcore import CF_MITIGATED, days_ago                       # noqa: E402
+import fetchcore                                                   # noqa: E402
+from fetchcore import BackingOff, CF_MITIGATED, days_ago           # noqa: E402
 import pending                                                    # noqa: E402
 import reads                                                      # noqa: E402
 
@@ -81,6 +82,9 @@ __all__ = [
     "dupe_norm", "loc_compatible", "parse_tracker_rows",
     "tracker_row_active", "find_tracker_dupe", "TRACK_VAGUE_LOC",
     "DISMISSED_JOB_DDL", "pretty_company",
+    # what the hosts have told us
+    "BACKOFF_FILE", "HTTP_CACHE", "share_http_state", "slow_down_lines",
+    "unchanged_lines", "HTTP_429", "split_errors",
     "TRACKER_HEADER", "TRACKER_FOOTER",
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
@@ -1318,6 +1322,10 @@ def atomic_write(path, text):
 # ------------------------------------------------------------------ tracker --
 
 TRACKER = os.path.abspath(os.path.join(HERE, "..", "applications.md"))
+# Waits a host has asked for, and the bodies kept for conditional requests.
+# Both are fetchcore's; these only say where the sweep keeps them.
+BACKOFF_FILE = os.path.join(HERE, ".backoff.json")
+HTTP_CACHE = os.path.join(HERE, ".httpcache")
 
 TRACKER_HEADER = """# Application Tracker
 
@@ -1516,6 +1524,60 @@ def find_tracker_dupe(cand, rows):
 
 
 NO_JD_NOTE = " (description unavailable, score is title only)"
+
+HTTP_429 = re.compile(r"\bHTTP Error 429\b")
+
+
+def split_errors(errors):
+    """(dead, challenged, slowed) - three causes that need three remedies.
+
+    A challenge carries Cloudflare's marker. A plain 429 is a live board
+    asking for quiet: filed under "dead boards" it came with an instruction to
+    re-point or prune it. Everything else is the dead-board list.
+    """
+    challenged = [e for e in errors if CF_MITIGATED in e]
+    rest = [e for e in errors if CF_MITIGATED not in e]
+    return ([e for e in rest if not HTTP_429.search(e)], challenged,
+            [e for e in rest if HTTP_429.search(e)])
+
+
+def slow_down_lines(waits, quiet):
+    """Footer lines for hosts that asked for quiet. [] when none did.
+
+    `waits` is fetchcore.backing_off(): every wait still running, whether it
+    started in this run or was handed over by another lane. `quiet` counts the
+    boards this run did not ask because of one. Both are shown, because a wait
+    that began on this run's LAST request has skipped nothing yet and still
+    has to be said.
+    """
+    hosts = sorted(set(waits) | set(quiet))
+    if not hosts:
+        return []
+    out = ["---", "**Asked to slow down — these hosts are not being polled "
+                  "until the time shown. The boards are fine; do NOT prune:**"]
+    for h in hosts:
+        e = waits.get(h)
+        when = (time.strftime("%H:%M", time.localtime(e["until"]))
+                if e else "the wait has just ended")
+        why = f" ({e['why']})" if e and e.get("why") else ""
+        again = (f", refused {e['step']} times running"
+                 if e and e.get("step", 1) > 1 else "")
+        out.append(f"- {h}: {quiet.get(h, 0)} boards not read this run, "
+                   f"asking again after {when}{why}{again}")
+    return out
+
+
+def unchanged_lines(cond):
+    """One footer line for the conditional requests. [] when none were made."""
+    hosts = sorted({h for h, _ in cond})
+    if not hosts:
+        return []
+    parts = []
+    for h in hosts:
+        same, new = cond[h, "unchanged"], cond[h, "downloaded"]
+        parts.append(f"{h} {same} of {same + new}")
+    return ["---", "**Unchanged since the last read, so not downloaded "
+                   "again:** " + " · ".join(parts)]
 
 
 def append_to_tracker(jobs, path, min_score):
@@ -1920,6 +1982,8 @@ def main():
                 tasks.append((src, task, fn))
 
     jobs, errors, failed = [], [], set()
+    # host -> boards not asked because the host had asked for quiet.
+    quiet = collections.Counter()
     with cf.ThreadPoolExecutor(a.workers) as ex:
         futs = {ex.submit(fn, tok): (src, tok) for src, tok, fn in tasks}
         for f in cf.as_completed(futs):
@@ -1927,6 +1991,11 @@ def main():
             label = tok["name"] if isinstance(tok, dict) else tok
             try:
                 jobs.extend(f.result())
+            except BackingOff as e:
+                # Not an error line each: 201 Greenhouse boards behind one
+                # request for quiet is one fact, and the footer says it once.
+                quiet[e.host] += 1
+                failed.add((src, label))
             except Exception as e:
                 errors.append(f"{src}/{label}: {type(e).__name__} {e}")
                 failed.add((src, label))
@@ -2459,6 +2528,8 @@ def main():
     if retry_problems:
         L += ["---", "**`retry_hours` is malformed — no board is being "
                      "retried:**"] + [f"- ⚠️ {p}" for p in retry_problems]
+    L += slow_down_lines(fetchcore.backing_off(), quiet)
+    L += unchanged_lines(fetchcore.COND)
     if errors:
         # A bot challenge and a dead token are the same string to the eye -
         # "HTTPError" - and they need OPPOSITE remedies. board_health has
@@ -2466,8 +2537,10 @@ def main():
         # challenged Workday tenant was being filed under "dead boards" with
         # an instruction to re-point or prune it. Following that advice would
         # have deleted 40-odd working boards.
-        challenged = [e for e in errors if CF_MITIGATED in e]
-        dead = [e for e in errors if CF_MITIGATED not in e]
+        dead, challenged, slowed = split_errors(errors)
+        if slowed:
+            L += ["---", "**Refused with HTTP 429 — live boards, asked too "
+                         "often. Do NOT prune:**"] + [f"- {e}" for e in slowed]
         if dead:
             L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
                  [f"- {e}" for e in dead]
@@ -2559,7 +2632,20 @@ def main():
     return 1 if track_failed else 0
 
 
+def share_http_state():
+    """Let every lane share what the hosts have told us.
+
+    Called from the command line only, never from main(): a test that drives
+    main() with fake adapters must not be able to write a wait or a cached
+    body where the real lanes will read it.
+    """
+    fetchcore.share_backoff(BACKOFF_FILE)
+    fetchcore.use_cache(HTTP_CACHE)
+    fetchcore.prune_cache()
+
+
 if __name__ == "__main__":
+    share_http_state()
     try:
         sys.exit(main() or 0)
     except KeyboardInterrupt:

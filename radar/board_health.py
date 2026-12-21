@@ -25,6 +25,7 @@ Standard library only.
 """
 
 import argparse
+import collections
 import concurrent.futures as cf
 import json
 import os
@@ -35,11 +36,15 @@ from datetime import datetime, timezone
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import adapters  # noqa: E402
+import fetchcore  # noqa: E402
 import job_radar as jr  # noqa: E402
 
 # How many consecutive zero samples before it counts as a regression. One zero
 # could be a blip; three in a row on a board with history is a broken parser.
 ZEROES_BEFORE_ALERT = 3
+# sample()'s "error" for a board that was not asked because its host had
+# asked for quiet. Never counted as an error.
+NOT_ASKED = "not asked"
 # A board whose best-ever count was 1 or 2 going quiet is a small employer with
 # nothing open, not a broken adapter. Alerting on those teaches you to ignore
 # the monitor - 35 of the tracked boards have a best_count of 1-2, so each would
@@ -171,6 +176,11 @@ def sample(task):
         else:
             n = len(fn(tok))
         return src, name, n, None, None
+    except fetchcore.BackingOff as e:
+        # The host asked for quiet and was not asked. That says nothing about
+        # this board, so it must not walk its error counter toward a "dead
+        # board" alert: main() leaves a NOT_ASKED row exactly as it found it.
+        return src, name, None, NOT_ASKED, None
     except Exception as e:
         # Keep the STATUS CODE, not just the exception class. See TRIAGE below
         # for the morning this cost - "HTTPError" is the same string for a
@@ -291,9 +301,13 @@ def main():
     prior_err = {b: e for b, e in
                  conn.execute("SELECT board, COALESCE(errors,0) FROM board_health")}
     pend_err, pend_ok = [], []
+    not_asked = collections.Counter()
     for src, name, n, err, code in results:
         key = f"{src}/{name}"
         best, zeroes = prior.get(key, (0, 0))
+        if n is None and err == NOT_ASKED:
+            not_asked[src] += 1
+            continue
         if n is None:
             # A fetch error used to `continue` - deliberately, so one network
             # blip could not look like a dead parser. But a board whose token
@@ -344,8 +358,13 @@ def main():
     if not jr.db_write(conn, _save, label="board_health"):
         print("  !! board_health could not save - database stayed locked")
 
-    n_err = sum(1 for r in results if r[2] is None)
-    print(f"  sampled {len(results)} boards · {n_err} fetch errors · "
+    n_err = sum(1 for r in results if r[2] is None and r[3] != NOT_ASKED)
+    for src in sorted(not_asked):
+        print(f"  -- {src}: {not_asked[src]} boards NOT sampled - the host "
+              f"asked for quiet (see the sweep footer). Their counters are "
+              f"unchanged.")
+    print(f"  sampled {len(results) - sum(not_asked.values())} boards · "
+          f"{n_err} fetch errors · "
           f"{new_zero} returned zero · "
           f"{len(regressed)} regressed")
     for key, best, z in regressed:
@@ -442,4 +461,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Honour a wait the sweep was given, and tell the sweep about one given
+    # here. From the command line only - see job_radar.share_http_state.
+    fetchcore.share_backoff(jr.BACKOFF_FILE)
     sys.exit(main())

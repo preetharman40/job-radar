@@ -4431,3 +4431,52 @@ Message-ID; it now asks for that one header for the whole window in a single
 command and skips the bodies it has seen. Anything unclear - a failed command,
 a reply it cannot parse, a message with no Message-ID - is downloaded as
 before.
+
+## Being asked to slow down, and not downloading what has not changed (2026-12-21)
+
+A review of where the next 429 would come from. Workday aside, no host had
+refused a request since Ashby in early November - but three hosts carry about
+18,000 of the radar's requests a day with no pacing at all (Greenhouse
+~10,000, SmartRecruiters ~4,600, Lever ~3,640), the mail lane adds boards to
+them every night without anyone deciding to, and Ashby had started refusing on
+exactly the day its list grew from 55 to 95.
+
+Two things were missing.
+
+**Nothing listened to a 429.** `req()` rightly does not resend a refused
+request, but every other request to that host still went out - the rest of the
+burst, and the whole burst again five minutes later. Now the first real 429
+closes the HOST: `fetchcore` raises `BackingOff` before sending, for as long
+as `Retry-After` asked, or 15 minutes doubling to 6 hours when the server gave
+no figure. The first answer after a wait clears it. The sweep keeps the waits
+in `.backoff.json` so the fast lane honours what the 30-minute lane was told.
+
+- A Cloudflare challenge is excluded although it arrives as a 429. It is
+  decided per request and waiting does not clear it, so backing off would only
+  blind tenants that are read between waves.
+- Boards not asked are ONE footer line per host, not an error each, and
+  `board_health` leaves their counters alone - otherwise three quiet mornings
+  would raise a "dead board" alert for 201 working boards.
+- A plain 429 used to be filed under "Dead boards - run discover.py", which is
+  an instruction to prune a live board. It has its own heading now.
+- Only the command line names the shared file (`share_http_state`), never
+  `main()`. The tests drive `main()` with fake adapters and fake 429s; had
+  `main()` named the real file, running the test suite would have closed real
+  hosts for the real lanes.
+
+**Every poll downloaded the whole board.** Measured: Greenhouse, Lever and
+SmartRecruiters each send an ETag and each answer 304 with an empty body when
+it is sent back, against 293 kB for a single Lever board. `req(url,
+cond=True)` keeps the body and its ETag in `.httpcache/` and returns the kept
+body on 304. The request count is unchanged; what they have to send is not.
+
+The risk in any cache is that it lies quietly, so: a copy older than six
+hours is never offered, which means every board is downloaded whole at least
+four times a day whatever the server claims; and a 304 for a copy that will
+not parse is thrown away and the request made again plainly.
+
+Not done, on purpose: pacing Greenhouse, Lever or SmartRecruiters in advance.
+None has ever refused, and a gap invented without a measurement is a guess
+that slows every sweep. If one of them does start refusing, the back-off
+holds the line and the footer says so, and that is the day to measure a gap
+the way Ashby's was.

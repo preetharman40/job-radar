@@ -38,7 +38,7 @@ def _read(tok, flt):
     out, offset = [], 0
     for _ in range(SR_MAX_PAGES):
         d = req(f"https://api.smartrecruiters.com/v1/companies/{tok}"
-                 f"/postings?limit=100&offset={offset}{flt}")
+                 f"/postings?limit=100&offset={offset}{flt}", cond=True)
         rows = d.get("content") or []
         for j in rows:
             L = j.get("location") or {}

@@ -479,7 +479,8 @@ def _generated():
     the fast lane's board list has to travel with the code.
     """
     want = ["radar/boards_added.log", "radar/digest.md", "radar/events.jsonl",
-            "radar/radar.log", "radar/fast.log", "radar/.heartbeat"]
+            "radar/radar.log", "radar/fast.log", "radar/.heartbeat",
+            "radar/.backoff.json", "radar/.httpcache/x.json.gz"]
     bad = []
     for f in want:
         rc, _ = sh("git", "check-ignore", "-q", f, cwd=ROOT)
