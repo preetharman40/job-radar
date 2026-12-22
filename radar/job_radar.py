@@ -24,6 +24,7 @@ No third-party dependencies. Python 3.8+.
 """
 
 import argparse
+import collections
 import concurrent.futures as cf
 import json
 import os
@@ -33,7 +34,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "seen.sqlite3")
@@ -50,8 +51,11 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import adapters                                                   # noqa: E402
-from adapters import ADAPTERS, WD_TRUNCATED                       # noqa: E402
-from fetchcore import days_ago                                     # noqa: E402
+from adapters import ADAPTERS, WD_READS, WD_TERMS, WD_TRUNCATED   # noqa: E402
+import fetchcore                                                   # noqa: E402
+from fetchcore import BackingOff, CF_MITIGATED, days_ago           # noqa: E402
+import pending                                                    # noqa: E402
+import reads                                                      # noqa: E402
 
 # What the rest of the radar may read off this module. Everything here is
 # this file's own: paths, the classifier, the scorer, the tracker, the locks
@@ -69,16 +73,23 @@ __all__ = [
     "title_match", "level_of", "classify_location", "provinces_of",
     "near_miss", "near_miss_location",
     "arrangement", "canadian_option", "score", "band_of",
+    "CANADA_ELIGIBLE", "scoped", "decided_abroad", "ABROAD_RECHECK_DAYS",
     # per-posting checks that need the classifier
     "offshore_marker", "office_mismatch",
     # pipeline
     "hydrate", "will_hydrate", "append_to_tracker", "main",
     # tracker duplicate guard
     "dupe_norm", "loc_compatible", "parse_tracker_rows",
-    "tracker_row_active", "find_tracker_dupe",
+    "tracker_row_active", "find_tracker_dupe", "TRACK_VAGUE_LOC",
+    "DISMISSED_JOB_DDL", "pretty_company",
+    # what the hosts have told us
+    "BACKOFF_FILE", "HTTP_CACHE", "share_http_state", "slow_down_lines",
+    "unchanged_lines", "HTTP_429", "split_errors",
+    "TRACKER_HEADER", "TRACKER_FOOTER",
     # infrastructure
     "FileLock", "TRACKER_LOCK", "db", "db_write", "claimed_urls",
-    "atomic_write",
+    "atomic_write", "PAUSE_KEY", "paused_sources", "PACE_KEY",
+    "paced_sources", "retry_sources", "polls_per_day", "ACCEPT_KEY", "accepted_refusals",
     "notify", "ntfy_topic",
 ]
 
@@ -564,6 +575,50 @@ GLOBAL_REMOTE = re.compile(
 # means the req really is US-only.
 US_ONLY = re.compile(
     r"united\s+states|\busa?\b|u\.s\.|us[\s-]+(only|based|remote)", re.I)
+# Does a description open a role filed abroad to someone living in Canada?
+#
+# Deliberately narrow. Measured on Veolia's 36 US remote postings, 2026-12-19:
+# six mention Canada and two mean it ("required to be eligible to lawfully work
+# in Canada"). The other four are a P.Eng. licence, site assignments, a service
+# region and a plant in Edmonton. So the word alone proves nothing; what counts
+# is a statement about where the person may live or be authorised to work.
+CANADA_ELIGIBLE = re.compile(
+    r"(?:eligible|authori[sz]ed|legally\s+(?:entitled|permitted|able)|"
+    r"right|permitted)\s+to\s+(?:lawfully\s+|legally\s+)?work\s+in\s+"
+    r"(?:the\s+)?(?:u\.?s\.?a?|united\s+states)?\s*(?:or|and|/|&)?\s*canada"
+    r"|canadian\s+work\s+authori[sz]ation"
+    r"|(?:remote|remotely|work\s+from\s+home)[^.]{0,40}?"
+    r"(?:in|within|across|from|throughout)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|(?:based|located|resid(?:e|es|ing|ents?))\s+(?:in|of)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|(?:open|available)\s+to\s+(?:candidates|applicants|residents)\s+"
+    r"(?:in|from|across|of)\s+(?:the\s+)?"
+    r"(?:(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*)?canada"
+    r"|anywhere\s+in\s+(?:north\s+america|canada"
+    r"|the\s+(?:u\.?s\.?a?|united\s+states)\s*(?:or|and|/|&)\s*canada)"
+    r"|canada[\s-]+(?:based|remote)|remote[\s,(/-]+canada"
+    # "Location: US or Canada" - a labelled line in the description itself.
+    # Chainguard's wording, and the one real match the first version missed
+    # when all boards were measured on 2026-12-19.
+    r"|\blocations?\s*:\s*[^.;:]{0,40}?\bcanada\b", re.I)
+
+# A verdict that a remote posting filed abroad is NOT open to Canada is kept
+# this long and then asked again, in case the posting was edited.
+ABROAD_RECHECK_DAYS = 14
+
+
+def scoped(src, tok, tg):
+    """A plain token with its `_scope` entry folded in, for the fetch only.
+
+    The token stays a string in targets.json because make_fast, inbox and
+    board_health all treat that platform's entries as strings; the scope rides
+    alongside and is joined here, in memory, where the task list is built."""
+    s = ((tg.get("_scope") or {}).get(src) or {}).get(tok) \
+        if isinstance(tok, str) else None
+    return {"name": tok, **s} if s else tok
+
+
 MULTI_HINT = re.compile(r"\b\d+\s+locations?\b|\bmultiple locations\b", re.I)
 # GLOBAL exists only because a req is open to the whole world, so it carries no
 # evidence that THIS role suits you - and the vendor-family rules (support,
@@ -602,12 +657,44 @@ PROV_RE = {k: _word_re(v) for k, v in PROVINCES.items()}
 PROV_CODE = re.compile(r"[,(/]\s*(AB|ON|BC|QC|MB|SK|NS|NB|NL|PE)\b")
 
 
+# A province can be named in order to EXCLUDE it, and reading that as a
+# location inverts the posting's meaning. Safe Software files four Canada-wide
+# DevOps reqs as "Canada Wide - Excluding Quebec", which this function used to
+# report as {"QC"} - the one province they cannot be done from. The cost is
+# both ways and both silent: `--province ON` dropped all four, because their
+# province set was non-empty and did not intersect, while `--province QC`
+# offered them up. An empty set is the right answer for a country-wide
+# posting, and main() already keeps a job whose set is empty under every
+# province filter.
+EXCLUDE_RE = re.compile(
+    r"\b(?:excluding|excludes|exclude|excl\.?|except(?:\s+for)?|"
+    r"outside(?:\s+of)?|other\s+than|but\s+not|not\s+in)\b", re.I)
+# Where an exclusion clause stops. Deliberately NOT the comma: boards write
+# "excluding Quebec, Alberta" and both are excluded, so a comma continues the
+# clause. A slash, semicolon, pipe or closing bracket starts a new location -
+# "British Columbia / Canada Wide - Excluding Quebec" has to keep its BC.
+EXCLUDE_END = re.compile(r"[/;)|]")
+
+
+def _province_hits(s):
+    return ({k for k, rx in PROV_RE.items() if rx.search(s)}
+            | set(PROV_CODE.findall(s.upper())))
+
+
 def provinces_of(loc):
-    """Every Canadian province a posting names. Empty = remote or unclear."""
+    """Every Canadian province a posting names. Empty = remote or unclear.
+
+    A province named inside an "excluding ..." clause is subtracted rather
+    than collected, so a Canada-wide posting comes back empty instead of
+    pinned to the province it rules out.
+    """
     if not loc:
         return set()
-    out = {k for k, rx in PROV_RE.items() if rx.search(loc)}
-    out |= set(PROV_CODE.findall(loc.upper()))
+    out = _province_hits(loc)
+    for m in EXCLUDE_RE.finditer(loc):
+        tail = loc[m.end():]
+        stop = EXCLUDE_END.search(tail)
+        out -= _province_hits(tail[:stop.start()] if stop else tail)
     return out
 
 
@@ -818,11 +905,13 @@ def will_hydrate(j):
     """Does this posting cost a pass-2 HTTP request?
 
     Read by hydrate() and by main()'s request counter, so the count and the
-    behaviour cannot drift apart. Ten of the 22 platforms deliver the
-    description in the pass-1 list response - lever's `descriptionPlain`,
-    workable, rippling, teamtailor, recruitee, taleo, wpjobs, oracle, amazon,
-    html - and those cost nothing here however many finalists they produce.
-    The other twelve need one request each.
+    behaviour cannot drift apart. Six platforms deliver the description in
+    the pass-1 list response - lever's `descriptionPlain`, workable,
+    teamtailor, recruitee, wpjobs, amazon - and those cost nothing here
+    however many finalists they produce. The rest need one request each.
+    Rippling, Oracle, Taleo and html were on the first list until December
+    2026 and never belonged there; selftest now measures the claim instead of
+    trusting it.
     """
     kind = j.get("hyd")
     return bool(kind and adapters.HYDRATORS.get(kind[0]))
@@ -836,8 +925,12 @@ def hydrate(j):
     before = j.get("location") or ""
     try:
         fn(j, kind)
-    except Exception:
-        pass
+    except Exception as e:
+        # Recorded, not swallowed. This was a bare `pass`, and the posting
+        # went on to be scored on its title as if that were all there was to
+        # know about it. See pending.py.
+        j["no_jd"] = f"{type(e).__name__}: {e}"[:200]
+        j["closed"] = pending.is_closed(e)
     # An adapter may correct the location while hydrating: Workday's
     # "3 Locations" placeholder resolves to real cities only on the posting
     # detail. Pass 1 derived bucket, provinces and arrangement from the
@@ -886,6 +979,277 @@ class FileLock:
     def __exit__(self, *a):
         fcntl.flock(self.fh, fcntl.LOCK_UN)
         self.fh.close()
+
+
+# A pause is a DEADLINE, not a flag, and that is the whole design.
+#
+# Workday's Cloudflare started refusing this IP on 2026-11-15. By the 18th the
+# fast lane had been taken off Workday entirely - 0 of 7 runs saw a 429 - and
+# the 30-minute lane was still sending about 12,000 requests a day that came
+# back 429 every single time, roughly 80 minutes of wall-clock per day spent
+# being refused, on traffic that is also the one thing that plausibly keeps a
+# reputation-based block alive.
+#
+# The obvious fix is to delete the platform from targets.json and put it back
+# later. The reason not to is that "later" is a person remembering, and a
+# radar silently missing 50 boards looks exactly like a radar that is fine.
+# This expires on its own: once the timestamp passes, nothing has to be done
+# and nothing can be forgotten. Until then every layer that can speak says so
+# - the sweep footer, board_health, morning_check and selftest - because a
+# suppression nobody can see is indistinguishable from a bug.
+ACCEPT_KEY = "_accepted"
+
+
+def accepted_refusals(tg, now=None):
+    """-> ({platform: spec} whose refusals are accepted, [complaint, ...])
+
+    The third kind of deliberate suppression, and the most dangerous one, so
+    it is the most constrained.
+
+    A pause stops polling. A cadence polls less. This one changes neither: we
+    keep polling, the boards keep refusing, and we agree not to be told about
+    it. That is the right answer when a refusal is understood, permanent and
+    not ours to fix - Cloudflare serves a bot challenge on 41 of 50 Workday
+    tenants, and no setting on this side clears it - but it is also exactly
+    how a monitor goes quietly deaf. So an acceptance must:
+
+      * name an expiry, and stop applying the moment it passes. The condition
+        comes back loudly in a week whether or not anyone remembered to
+        review it. This is the whole reason it is config and not a code
+        change.
+      * carry a ceiling per run and per day. An accepted condition is
+        accepted at its MEASURED size; a refusal rate that doubles is a new
+        fact and has to get through.
+      * say why, in the file, next to the entry.
+
+    Anything missing, malformed or expired means NOT accepted, which means
+    the alert fires. Every other suppression in here fails toward noise and
+    this one fails hardest, because the cost of a wrong pause is a gap in
+    coverage you can see in the footer, and the cost of a wrong acceptance is
+    silence.
+    """
+    raw = tg.get(ACCEPT_KEY) or {}
+    now = now or datetime.now(timezone.utc)
+    live, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{ACCEPT_KEY} must be an object of platform -> spec, got "
+                    f"{type(raw).__name__} - accepting nothing"]
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_"):
+            continue
+        if not isinstance(spec, dict):
+            problems.append(f"{src}: spec must be an object, got "
+                            f"{type(spec).__name__} - NOT accepted")
+            continue
+        missing = [k for k in ("until", "why", "ceiling_per_run",
+                               "ceiling_per_day") if k not in spec]
+        if missing:
+            problems.append(f"{src}: spec is missing {', '.join(missing)} "
+                            f"- NOT accepted")
+            continue
+        bad = [k for k in ("ceiling_per_run", "ceiling_per_day")
+               if not isinstance(spec[k], int) or isinstance(spec[k], bool)
+               or spec[k] < 1]
+        if bad:
+            problems.append(f"{src}: {', '.join(bad)} must be a positive "
+                            f"integer - NOT accepted")
+            continue
+        if not isinstance(spec["until"], str):
+            problems.append(f"{src}: until must be an ISO timestamp string "
+                            f"- NOT accepted")
+            continue
+        try:
+            when = datetime.fromisoformat(spec["until"].replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"{src}: cannot read until {spec['until']!r} "
+                            f"- NOT accepted")
+            continue
+        if when.tzinfo is None:
+            problems.append(f"{src}: until {spec['until']!r} has no timezone "
+                            f"- NOT accepted, add Z or an offset")
+            continue
+        if when <= now:
+            # Not a complaint: an expiry doing its job is the design working,
+            # and the alert it un-suppresses is the report.
+            continue
+        live[src] = spec
+    return live, problems
+
+
+PACE_KEY = "_cadence"
+
+
+def _board_name(tok):
+    return tok.get("name", str(tok)) if isinstance(tok, dict) else tok
+
+
+def _paced_platforms(tg):
+    raw = tg.get(PACE_KEY) or {}
+    return ({k for k in raw if not k.startswith("_")}
+            if isinstance(raw, dict) else set())
+
+
+def paced_sources(tg, now=None):
+    """-> ({platform: "why it is not polled now"}, [complaint, ...])
+
+    A platform in `tg[PACE_KEY]` is polled only during the LOCAL hours it
+    lists, and skipped on every other run. This exists because a pause and a
+    poll are not the only two options.
+
+    Workday is the case it was written for. 50 enterprise tenants x 13 search
+    terms is 650 queries a run, and the daily lane runs 26 times a day: 16,900
+    queries a day at RBC, TD, BMO, CIBC, Manulife and 45 others, for a
+    personal job search. That is disproportionate however they respond to it,
+    and most of it buys nothing - an enterprise req lives for weeks, so asking
+    every 30 minutes finds the same postings 26 times. Four polls a day is
+    four chances to see a new req on the day it opens, at 15% of the requests.
+
+    LOCAL hours, not UTC, because cron runs local and the person reading the
+    config thinks in local. DST is then somebody else's problem, correctly.
+
+    Stateless on purpose: the decision comes from the clock alone, so two
+    lanes, a manual run and a dry run all agree without a lock or a file
+    recording "when did we last poll Workday".
+
+    Like `paused_sources`, every malformed shape fails toward POLLING and says
+    so. The opposite direction lets one typo quietly cut a platform's coverage
+    by 85% while every lane keeps reporting success.
+    """
+    raw = tg.get(PACE_KEY) or {}
+    now = now or datetime.now().astimezone()
+    skip, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{PACE_KEY} must be an object of platform -> "
+                    f"{{\"hours\": [...]}}, got {type(raw).__name__} - "
+                    f"ignoring it, every platform polls every run"]
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_"):
+            continue                      # prose, same as everywhere else
+        hours = spec.get("hours") if isinstance(spec, dict) else None
+        if not isinstance(hours, list) or not hours:
+            problems.append(f"{src}: needs a non-empty \"hours\" list, got "
+                            f"{spec!r} - polling it every run")
+            continue
+        bad = [h for h in hours
+               if not isinstance(h, int) or isinstance(h, bool)
+               or not 0 <= h <= 23]
+        if bad:
+            problems.append(f"{src}: hours must be integers 0-23, got "
+                            f"{bad!r} - polling it every run")
+            continue
+        if now.hour in hours:
+            continue                      # this is one of its slots
+        later = sorted(h for h in hours if h > now.hour)
+        nxt = (f"{later[0]:02d}:00 today" if later
+               else f"{min(hours):02d}:00 tomorrow")
+        skip[src] = (f"polls at {', '.join('%02d:00' % h for h in sorted(hours))} "
+                     f"- next {nxt}")
+    return skip, problems
+
+
+def retry_sources(tg, now=None):
+    """-> ({platform, ...} in a retry hour right now, [complaint, ...])
+
+    A paced platform may also list `retry_hours`. In those hours it is still
+    not polled - except for the boards whose last attempt was not a full
+    read, which get one more try (reads.to_retry picks them). Written for
+    Workday on 2026-12-19: Cloudflare's challenge is per request and comes
+    in waves, so a board refused at 11:07 and 11:37 waited for 15:07, and
+    seven boards had gone 36 hours or more without a read.
+
+    This costs the boards that answered nothing, which is the difference
+    from simply adding slots to `hours`.
+
+    A malformed `retry_hours` means NO retries and a complaint. That is the
+    opposite of how a malformed `hours` fails, on purpose: the slots are the
+    coverage and must fail toward polling, while a retry is extra requests
+    and must not be sent on the strength of a typo.
+    """
+    raw = tg.get(PACE_KEY) or {}
+    now = now or datetime.now().astimezone()
+    live, problems = set(), []
+    if not isinstance(raw, dict):
+        return set(), []                  # paced_sources already complains
+    for src, spec in sorted(raw.items()):
+        if src.startswith("_") or not isinstance(spec, dict):
+            continue
+        if "retry_hours" not in spec:
+            continue
+        hours = spec["retry_hours"]
+        bad = (not isinstance(hours, list) or not hours or
+               [h for h in hours if not isinstance(h, int)
+                or isinstance(h, bool) or not 0 <= h <= 23])
+        if bad:
+            problems.append(f"{src}: retry_hours must be a non-empty list of "
+                            f"integers 0-23, got {hours!r} - NOT retrying")
+            continue
+        if now.hour in hours:
+            live.add(src)
+    return live, problems
+
+
+def polls_per_day(spec, runs_per_hour=2):
+    """-> attempts per board per day under one `_cadence` entry, or None.
+
+    The daily lane runs at :07 and :37, so a slot hour is two polls. A retry
+    hour is ONE attempt whatever the lane does, because reads.to_retry will
+    not try a board twice in a clock hour. The refusal ceilings in
+    `_accepted` are sized from this, in selftest and in the tests, so it
+    lives in one place.
+    """
+    hours = spec.get("hours") if isinstance(spec, dict) else None
+    if not isinstance(hours, list) or not hours:
+        return None
+    again = spec.get("retry_hours")
+    return (len(hours) * runs_per_hour
+            + (len(again) if isinstance(again, list) else 0))
+
+
+PAUSE_KEY = "_paused"
+
+
+def paused_sources(tg, now=None):
+    """-> ({platform: expiry_iso} still in force, [complaint, ...])
+
+    `tg[PAUSE_KEY]` maps a platform name to an ISO-8601 UTC instant. The
+    platform is skipped until that instant, and polled normally after it.
+
+    A malformed or missing timestamp fails toward POLLING, loudly. The other
+    direction - treating an unparseable entry as paused - would let one typo
+    blind 50 boards for as long as nobody noticed, which is the failure this
+    whole mechanism exists to avoid. A complaint is returned rather than
+    raised so one bad entry cannot stop a sweep.
+    """
+    raw = tg.get(PAUSE_KEY) or {}
+    now = now or datetime.now(timezone.utc)
+    live, problems = {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"{PAUSE_KEY} must be an object of platform -> expiry, "
+                    f"got {type(raw).__name__} - ignoring it, nothing paused"]
+    for src, until in sorted(raw.items()):
+        # targets.json documents itself with underscore-prefixed keys
+        # throughout - _comment, _workday_note, _sf_note. The same convention
+        # holds inside this block, so _note is prose and not a platform. Left
+        # unhandled it was reported as an unreadable expiry on every run,
+        # which is a false alarm in the one register that must stay credible.
+        if src.startswith("_"):
+            continue
+        if not isinstance(until, str):
+            problems.append(f"{src}: expiry must be an ISO timestamp string, "
+                            f"got {type(until).__name__} - NOT paused")
+            continue
+        try:
+            when = datetime.fromisoformat(until.replace("Z", "+00:00"))
+        except ValueError:
+            problems.append(f"{src}: cannot read expiry {until!r} - NOT paused")
+            continue
+        if when.tzinfo is None:
+            problems.append(f"{src}: expiry {until!r} has no timezone - "
+                            f"NOT paused, add Z or an offset")
+            continue
+        if when > now:
+            live[src] = until
+    return live, problems
 
 
 def db_write(conn, fn, tries=4, budget=75.0, label="write"):
@@ -958,6 +1322,10 @@ def atomic_write(path, text):
 # ------------------------------------------------------------------ tracker --
 
 TRACKER = os.path.abspath(os.path.join(HERE, "..", "applications.md"))
+# Waits a host has asked for, and the bodies kept for conditional requests.
+# Both are fetchcore's; these only say where the sweep keeps them.
+BACKOFF_FILE = os.path.join(HERE, ".backoff.json")
+HTTP_CACHE = os.path.join(HERE, ".httpcache")
 
 TRACKER_HEADER = """# Application Tracker
 
@@ -1066,6 +1434,14 @@ TRACK_BLOCK_RE = re.compile(r"(?ms)^## (\d+)\. .*?(?=^## \d+\.|\Z)")
 TRACK_CLOSED = ("rejected", "declined", "closed", "withdrawn")
 
 
+# One definition, because three programs create this table: the sweep's db(),
+# the web app at delete time, and reposts.py.
+DISMISSED_JOB_DDL = (
+    "CREATE TABLE IF NOT EXISTS dismissed_job("
+    "url TEXT PRIMARY KEY, company TEXT, title TEXT, location TEXT, "
+    "source TEXT, at TEXT)")
+
+
 def dupe_norm(s):
     """Fold a company, title or location for duplicate comparison."""
     s = re.sub(r"\(.*?\)", " ", (s or "").lower())
@@ -1102,15 +1478,17 @@ def parse_tracker_rows(body):
         u = re.search(r"\*\*Apply:\*\*\s*(\S+)", blk)
         lo = re.search(r"\*\*Location:\*\*\s*(.*?)\s*-\s*bucket", blk)
         s = re.search(r"\*\*ATS:\*\*\s*(\S+)", blk)
+        f = re.search(r"\*\*Found:\*\*\s*(\d{4}-\d{2}-\d{2})", blk)
         meta[m.group(1)] = (u.group(1) if u else "",
                             lo.group(1) if lo else "",
-                            s.group(1) if s else "")
+                            s.group(1) if s else "",
+                            f.group(1) if f else "")
     rows = []
     for num, co, ti, status in TRACK_ROW_RE.findall(body):
-        url, loc, src = meta.get(num, ("", "", ""))
+        url, loc, src, found = meta.get(num, ("", "", "", ""))
         rows.append({"num": int(num), "company": co.strip(), "title": ti.strip(),
                      "status": status.strip().strip("` "), "location": loc,
-                     "source": src, "url": url})
+                     "source": src, "url": url, "found": found})
     return rows
 
 
@@ -1145,6 +1523,63 @@ def find_tracker_dupe(cand, rows):
     return None
 
 
+NO_JD_NOTE = " (description unavailable, score is title only)"
+
+HTTP_429 = re.compile(r"\bHTTP Error 429\b")
+
+
+def split_errors(errors):
+    """(dead, challenged, slowed) - three causes that need three remedies.
+
+    A challenge carries Cloudflare's marker. A plain 429 is a live board
+    asking for quiet: filed under "dead boards" it came with an instruction to
+    re-point or prune it. Everything else is the dead-board list.
+    """
+    challenged = [e for e in errors if CF_MITIGATED in e]
+    rest = [e for e in errors if CF_MITIGATED not in e]
+    return ([e for e in rest if not HTTP_429.search(e)], challenged,
+            [e for e in rest if HTTP_429.search(e)])
+
+
+def slow_down_lines(waits, quiet):
+    """Footer lines for hosts that asked for quiet. [] when none did.
+
+    `waits` is fetchcore.backing_off(): every wait still running, whether it
+    started in this run or was handed over by another lane. `quiet` counts the
+    boards this run did not ask because of one. Both are shown, because a wait
+    that began on this run's LAST request has skipped nothing yet and still
+    has to be said.
+    """
+    hosts = sorted(set(waits) | set(quiet))
+    if not hosts:
+        return []
+    out = ["---", "**Asked to slow down — these hosts are not being polled "
+                  "until the time shown. The boards are fine; do NOT prune:**"]
+    for h in hosts:
+        e = waits.get(h)
+        when = (time.strftime("%H:%M", time.localtime(e["until"]))
+                if e else "the wait has just ended")
+        why = f" ({e['why']})" if e and e.get("why") else ""
+        again = (f", refused {e['step']} times running"
+                 if e and e.get("step", 1) > 1 else "")
+        out.append(f"- {h}: {quiet.get(h, 0)} boards not read this run, "
+                   f"asking again after {when}{why}{again}")
+    return out
+
+
+def unchanged_lines(cond):
+    """One footer line for the conditional requests. [] when none were made."""
+    hosts = sorted({h for h, _ in cond})
+    if not hosts:
+        return []
+    parts = []
+    for h in hosts:
+        same, new = cond[h, "unchanged"], cond[h, "downloaded"]
+        parts.append(f"{h} {same} of {same + new}")
+    return ["---", "**Unchanged since the last read, so not downloaded "
+                   "again:** " + " · ".join(parts)]
+
+
 def append_to_tracker(jobs, path, min_score):
     """Append new high-scorers. Never rewrites existing rows or your notes."""
     if not os.path.exists(path):
@@ -1167,7 +1602,8 @@ def append_to_tracker(jobs, path, min_score):
     nxt = max(nums) + 1 if nums else 1
 
     todo = [j for j in jobs
-            if j["score"] >= min_score and j["url"].rstrip(".,)") not in seen_urls]
+            if (j["score"] >= min_score or j.get("force"))
+            and j["url"].rstrip(".,)") not in seen_urls]
     if not todo:
         return 0, nxt, []
 
@@ -1217,7 +1653,7 @@ def append_to_tracker(jobs, path, min_score):
 - **Level:** {j['level']} · **Score:** {j['score']} · **ATS:** {j['source']}
 - **Posted:** {pdate} ({age}) · **Last updated by recruiter:** {udate}
 - **Found:** {today}
-- **Resume keywords matched:** {', '.join(j['kw']) or '-'}
+- **Resume keywords matched:** {', '.join(j['kw']) or '-'}{NO_JD_NOTE if j.get('no_jd') else ''}
 
 **Why this fits:** {FAMILY_WHY.get(j['family'], '')}
 
@@ -1302,7 +1738,8 @@ def notify(jobs, topic, limit=6):
         age = "" if j["age"] is None else (
             " · posted today" if j["age"] == 0 else f" · {j['age']}d old")
         body = (f"{j['company']} · {j['location'][:60]}{age}\n"
-                f"matched: {', '.join(j['kw'][:6]) or '—'}")
+                f"matched: {', '.join(j['kw'][:6]) or '—'}"
+                + (NO_JD_NOTE if j.get("no_jd") else ""))
         # Publish as JSON, not via HTTP headers. urllib encodes headers as
         # latin-1, so a single en-dash in a title killed the push outright:
         #   UnicodeEncodeError: 'latin-1' codec can't encode character '\u2013'
@@ -1370,10 +1807,19 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS live("
               "url TEXT PRIMARY KEY, last_seen TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS sweeps(ts TEXT)")
+    # Remote postings filed abroad whose description was read and does not
+    # open the role to Canada. Not `seen`: that table means "the radar showed
+    # you this", and the mail lane says so to your face. This one only stops
+    # the same description being fetched again on every sweep.
+    c.execute("CREATE TABLE IF NOT EXISTS abroad_no("
+              "url TEXT PRIMARY KEY, title TEXT, company TEXT, decided TEXT)")
     # Jobs the user deleted from the tracker. Without this the next sweep just
     # re-adds them, because dedupe only looks at URLs currently in the file.
     c.execute("CREATE TABLE IF NOT EXISTS dismissed("
               "url TEXT PRIMARY KEY, at TEXT)")
+    # What each deleted job WAS. `dismissed` knows only the link, and LinkedIn
+    # gives a repost a new one - see reposts.py.
+    c.execute(DISMISSED_JOB_DDL)
     # Titles the TITLE GATE rejected that still look like infra work. Pure
     # diagnostics: nothing reads this table to make a decision. A table rather
     # than a log file because a full sweep re-rejects the same titles 26 times
@@ -1390,6 +1836,8 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS nearmiss_loc("
               "url TEXT PRIMARY KEY, title TEXT, company TEXT, location TEXT, "
               "bucket TEXT, first_seen TEXT)")
+    pending.ensure(c)
+    reads.ensure(c)
     return c
 
 
@@ -1414,6 +1862,25 @@ def claimed_urls():
     except sqlite3.Error as e:
         print(f">> could not read `seen` ({e}); hydrating the whole shortlist",
               file=sys.stderr)
+        return set()
+    finally:
+        c.close()
+
+
+def decided_abroad(now=None):
+    """URLs already read and found not open to Canada, still within the
+    recheck window. Same contract as claimed_urls(): read-only, and any
+    failure returns the empty set, which costs requests and nothing else."""
+    now = now or datetime.now(timezone.utc)
+    cut = (now - timedelta(days=ABROAD_RECHECK_DAYS)).isoformat(timespec="seconds")
+    try:
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error:
+        return set()
+    try:
+        return {u for (u,) in c.execute(
+            "SELECT url FROM abroad_no WHERE decided >= ?", (cut,))}
+    except sqlite3.Error:
         return set()
     finally:
         c.close()
@@ -1480,12 +1947,43 @@ def main():
     # terms, and whether a platform needs the fan-out at all, is the adapter's
     # own business: adapters.expand() asks it.
     tasks = []
+    paused, pause_problems = paused_sources(tg)
+    paced, pace_problems = paced_sources(tg)
+    retrying, retry_problems = retry_sources(tg)
+    # Reporting runs claim nothing, so a board they read has not had its
+    # postings filed: they neither record a read nor act on the record.
+    recording = not (a.all or a.no_claim or a.seed)
+    known_reads = reads.load(DB) if recording and retrying & set(paced) else {}
+    pause_skipped, pace_skipped, retried = {}, {}, {}
     for src, fn in ADAPTERS.items():
-        for tok in tg.get(src, []):
-            for task in adapters.expand(src, tok):
+        if src in paused:
+            # Counted, not silently dropped: the footer prints how many boards
+            # this cost so the number is never a mystery.
+            pause_skipped[src] = len(tg.get(src, []))
+            continue
+        if src in paced:
+            # Same contract as a pause: skipped, counted, and said out loud.
+            # A pause is checked first because it is the stronger statement -
+            # a platform that is both paused and paced is paused.
+            # In a retry hour the boards not read in full last time get one
+            # more try; the rest are skipped exactly as before.
+            toks = tg.get(src, [])
+            again = (reads.to_retry(known_reads, src, map(_board_name, toks))
+                     if src in retrying else set())
+            pace_skipped[src] = len(toks) - len(again)
+            if not again:
+                continue
+            retried[src] = sorted(again)
+            toks = [t for t in toks if _board_name(t) in again]
+        else:
+            toks = tg.get(src, [])
+        for tok in toks:
+            for task in adapters.expand(src, scoped(src, tok, tg)):
                 tasks.append((src, task, fn))
 
-    jobs, errors = [], []
+    jobs, errors, failed = [], [], set()
+    # host -> boards not asked because the host had asked for quiet.
+    quiet = collections.Counter()
     with cf.ThreadPoolExecutor(a.workers) as ex:
         futs = {ex.submit(fn, tok): (src, tok) for src, tok, fn in tasks}
         for f in cf.as_completed(futs):
@@ -1493,8 +1991,25 @@ def main():
             label = tok["name"] if isinstance(tok, dict) else tok
             try:
                 jobs.extend(f.result())
+            except BackingOff as e:
+                # Not an error line each: 201 Greenhouse boards behind one
+                # request for quiet is one fact, and the footer says it once.
+                quiet[e.host] += 1
+                failed.add((src, label))
             except Exception as e:
                 errors.append(f"{src}/{label}: {type(e).__name__} {e}")
+                failed.add((src, label))
+
+    # What each board on a paced platform gave us this run, written down with
+    # the claims further on. See reads.py.
+    read_now = {}
+    for src in sorted({s for s, _, _ in tasks} & _paced_platforms(tg)
+                      if recording else ()):
+        names = sorted({_board_name(t) for s, t, _ in tasks if s == src})
+        lost = {n for s, n in failed if s == src}
+        read_now[src] = (
+            reads.workday_outcomes(names, list(WD_READS), dict(WD_TERMS), lost)
+            if src == "workday" else reads.plain_outcomes(names, lost))
 
     # The same posting arrives more than once: a Workday req matches several
     # keyword queries, and some boards list one req under several countries
@@ -1533,7 +2048,22 @@ def main():
     veto_hits = {}
     for j in jobs:
         bucket, keep = classify_location(j["location"])
-        if not keep or bucket not in buckets:
+        # A remote posting filed abroad cannot be judged on its location: the
+        # location says where the requisition lives, and whether someone in
+        # Canada may take it is in the description. It goes through to pass 2
+        # and is decided there. Only if the sweep wants NA-REMOTE at all.
+        #
+        # Two ways in: an adapter marked it (a scoped company's remote read),
+        # or any board lists it as remote under a US address. Measured across
+        # every board on 2026-12-19: 2,740 such postings, 37 past the title,
+        # level and age rules below, one of them open to Canada. Remote
+        # postings in other foreign countries and ones naming no country are
+        # NOT included: 18 of the latter were read and none qualified.
+        abroad = ((j.get("remote_abroad")
+                   or (bucket == "US-ONLY" and REMOTE_RE.search(j["location"])))
+                  and "NA-REMOTE" in buckets
+                  and not (keep and bucket in buckets))
+        if not abroad and (not keep or bucket not in buckets):
             # The location log is the mirror of the title log below, and it is
             # gated the same way: the posting must be one this sweep would
             # otherwise have SHOWN. Without the title test it would fill with
@@ -1575,6 +2105,8 @@ def main():
             continue
         if j["age"] is not None and j["age"] > a.max_age:
             continue
+        if abroad:
+            j["geo_pending"] = True
         j.update(bucket=bucket, tier=tier, family=fam,
                  provinces=sorted(provinces_of(j["location"])),
                  arrangement=arrangement(j["location"], j.get("blob", "")))
@@ -1615,6 +2147,7 @@ def main():
     # ones, so it needs every score - that is the weekly fast.json rebuild,
     # and the one lane this cannot help.
     recurring = 0
+    claimed = set()
     if not a.all:
         claimed = claimed_urls()
         if claimed:
@@ -1622,9 +2155,98 @@ def main():
             shortlist = [j for j in shortlist if j["url"] not in claimed]
             recurring = before_seen - len(shortlist)
 
+    # A remote-abroad posting already read and found closed to Canada is not
+    # fetched again until the recheck window passes.
+    abroad_known = 0
+    if any(j.get("geo_pending") for j in shortlist):
+        known = decided_abroad()
+        before_known = len(shortlist)
+        shortlist = [j for j in shortlist
+                     if not (j.get("geo_pending") and j["url"] in known)]
+        abroad_known = before_known - len(shortlist)
+
+    # Postings held because their description would not load (pending.py).
+    # Reporting runs keep out of it: they claim nothing, so they must not
+    # hold anything either.
+    holding = not (a.all or a.no_claim or a.seed)
+    started = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    held = pending.load(DB) if holding else {}
+    let_go = set()                  # rows to delete from pending_jd
+    if held:
+        listed = {j["url"] for j in shortlist}
+        for url, row in held.items():
+            if url in claimed:
+                let_go.add(url)     # another lane finished it
+            elif (url not in listed and a.targets == TARGETS
+                  and row["platform"] not in paused
+                  and row["platform"] not in paced):
+                # Only the full sweep revives, and only when the platform is
+                # due: a held posting must not become a way round _cadence.
+                # A stored record is data, and data can be wrong: a row
+                # queued by hand on 2026-12-18 had no `bucket`, and the
+                # KeyError it raised further down took the whole 19:07 sweep
+                # with it. So a record that cannot be rebuilt is skipped and
+                # said so - it stays queued, where pending.py and selftest
+                # will flag it - and the location fields are derived again
+                # here rather than trusted from the record.
+                try:
+                    j = pending.revive(row, started)
+                    for k in ("title", "company", "location", "blob", "hyd"):
+                        j[k]
+                    j.setdefault("offices", [])
+                    j["bucket"], j["geo_keep"] = classify_location(j["location"])
+                    j["provinces"] = sorted(provinces_of(j["location"]))
+                    j["arrangement"] = arrangement(j["location"], j["blob"])
+                except Exception as e:
+                    print(f">> held posting has an unreadable record, skipped "
+                          f"({type(e).__name__}: {e}): {url}")
+                    continue
+                tier, fam = title_match(j["title"], j["company"])
+                if not tier or fam not in fams \
+                        or level_of(j["title"]) not in levels:
+                    print(f">> no longer matches the title rules, letting go: "
+                          f"{j['title']} - {j['company']}")
+                    let_go.add(url)
+                    continue
+                j.update(tier=tier, family=fam)
+                shortlist.append(j)
+        for j in shortlist:
+            if j["url"] in held:
+                j["held_days"] = pending.held_days(held[j["url"]], started)
+
     n_hydrated = sum(1 for j in shortlist if will_hydrate(j))
     with cf.ThreadPoolExecutor(a.workers) as ex:
         shortlist = list(ex.map(hydrate, shortlist))
+    let_go |= {j["url"] for j in shortlist
+               if j["url"] in held and not j.get("no_jd")}
+    # A posting that has been withdrawn while it waited. Claimed so that a
+    # stale listing cannot start the wait again, and named in the digest.
+    closed = [j for j in shortlist if j.get("closed") and holding
+              and (j.get("revived")
+                   or pending.due(held.get(j["url"]), started))]
+    if closed:
+        gone = {j["url"] for j in closed}
+        shortlist = [j for j in shortlist if j["url"] not in gone]
+        let_go |= gone
+
+    # Remote postings filed abroad, now that the description is in hand. Open
+    # to Canada -> NA-REMOTE. Not -> dropped by the re-check below, counted,
+    # and remembered so it is not fetched again tomorrow. One whose
+    # description would not load is neither: nothing was read, so nothing is
+    # remembered and the next sweep asks again.
+    abroad_no, abroad_unread = [], 0
+    for j in shortlist:
+        if not j.pop("geo_pending", False):
+            continue
+        if CANADA_ELIGIBLE.search(j.get("blob") or ""):
+            j["bucket"], j["geo_keep"] = "NA-REMOTE", True
+            j["arrangement"] = j.get("arrangement") or "remote"
+        else:
+            j["geo_keep"] = False
+            if j.get("no_jd"):
+                abroad_unread += 1
+            else:
+                abroad_no.append(j)
 
     # Rows that arrived as "N Locations" only have a real location after hydrate,
     # so the geography filter is re-applied to the corrected value. Everything
@@ -1634,7 +2256,7 @@ def main():
                  if j.get("geo_keep", True) and j["bucket"] in buckets
                  and not (j["family"] == "vendor"
                           and j["bucket"] in NO_VENDOR_BUCKETS)]
-    dropped_geo = before_geo - len(shortlist)
+    dropped_geo = before_geo - len(shortlist) - len(abroad_no) - abroad_unread
 
     # --max-age again, now that hydrate may have supplied the date.
     #
@@ -1647,7 +2269,10 @@ def main():
     # then - hydrate had read it - and nothing looked at it again.
     before_age = len(shortlist)
     shortlist = [j for j in shortlist
-                 if j["age"] is None or j["age"] <= a.max_age]
+                 if j["age"] is None
+                 # The cap asks whether it was fresh when FOUND, so days
+                 # spent waiting for a description do not count against it.
+                 or j["age"] <= a.max_age + j.get("held_days", 0)]
     dropped_age = before_age - len(shortlist)
 
     if provs:
@@ -1657,11 +2282,21 @@ def main():
                      if not j["provinces"] or (set(j["provinces"]) & provs)]
 
     hits = []
+    waiting = []
     for j in shortlist:
         s, kw, lvl = score(j["title"], j["company"], j["tier"], j["family"], j["blob"])
         if s < a.min_score:
+            if j["url"] in held:
+                let_go.add(j["url"])    # a rule change put it below the floor
             continue
         j.update(score=s, kw=kw, level=lvl)
+        if holding and j.get("no_jd") and s < a.track_min_score:
+            # Over the line on its title alone goes straight out, labelled.
+            # Under it, the score means nothing yet: wait, then file anyway.
+            if not pending.due(held.get(j["url"]), started):
+                waiting.append(j)
+                continue
+            j["force"] = True
         hits.append(j)
 
     conn = db()
@@ -1710,6 +2345,22 @@ def main():
                                (j["url"], j["title"], j["company"], now))
             if cur.rowcount:
                 fresh.append(j)
+        # Same transaction as the claims, so a posting is always in exactly
+        # one of the two tables and a rollback undoes both.
+        for j in waiting:
+            pending.hold(conn, j, now)
+        for j in closed:
+            conn.execute("INSERT OR IGNORE INTO seen VALUES(?,?,?,?)",
+                         (j["url"], j["title"], j["company"], now))
+        pending.release(conn, let_go | {j["url"] for j in hits})
+        for j in abroad_no:
+            conn.execute("INSERT OR REPLACE INTO abroad_no VALUES(?,?,?,?)",
+                         (j["url"], j["title"], j["company"], now))
+        # With the claims, not before them: "read in full" has to mean the
+        # postings were filed, or a retry is skipped for a board whose jobs
+        # were lost when this transaction rolled back.
+        for src, outcomes in read_now.items():
+            reads.record(conn, src, outcomes, now)
     # fresh is rebuilt from scratch on each attempt: a retry re-runs the
     # INSERTs after a rollback, so appending without clearing would count a
     # posting twice and notify twice.
@@ -1769,11 +2420,18 @@ def main():
          # other, because a sudden fall in `recurring` means boards went
          # quiet while a fall in `matched` only means a slow day.
          + (f" · {recurring} recurring" if recurring else "")
+         + (f" · {len(waiting)} waiting for a description" if waiting else "")
          # Worth showing: these are rows that looked like candidates until their
          # real cities were resolved, so a sudden jump means a board started
          # collapsing its locations rather than that the search got narrower.
          + (f" · {dropped_geo} dropped once \"N Locations\" resolved"
             if dropped_geo else "")
+         + (f" · {len(abroad_no)} remote abroad, not open to Canada"
+            if abroad_no else "")
+         + (f" · {abroad_unread} remote abroad, description unread"
+            if abroad_unread else "")
+         + (f" · {abroad_known} remote abroad, already checked"
+            if abroad_known else "")
          + (f" · {dropped_age} dropped once the posting date arrived"
             if dropped_age else "")
          # The title gate finally reporting itself. Not a count of mistakes -
@@ -1825,6 +2483,8 @@ def main():
                   f"- {tagstr} · posted {age}",
                   f"- {j['url']}",
                   f"- matched: {', '.join(j['kw']) or '—'}"]
+            if j.get("no_jd"):
+                L.append("- ⚠️ description unavailable, score is title only")
             for warn in (office_mismatch(j), offshore_marker(j)):
                 if warn:
                     L.append(f"- ⚠️ {warn}")
@@ -1832,9 +2492,78 @@ def main():
 
     if not show:
         L.append("_Nothing new. Try `--all`, or lower `--min-score`._")
+    if waiting:
+        L += ["---", "**Description would not load — held and retried, filed "
+                     "anyway after a day:**"] + \
+             [f"- {j['title']} — {j['company']}" for j in waiting]
+    if closed:
+        L += ["---", "**Closed before a description could be read:**"] + \
+             [f"- {j['title']} — {j['company']}" for j in closed]
+    if pause_skipped:
+        L += ["---", "**Platforms paused — these boards were NOT polled:**"] + \
+             [f"- {src}: {pause_skipped[src]} boards, until {paused[src]}"
+              for src in sorted(pause_skipped)]
+    if pause_problems:
+        L += ["---", "**`_paused` is malformed — the platforms below are being "
+                     "polled normally:**"] + [f"- ⚠️ {p}" for p in pause_problems]
+    if pace_skipped:
+        L += ["---", "**Platforms on a reduced cadence — not polled this "
+                     "run:**"] + \
+             [f"- {src}: {pace_skipped[src]} boards, {paced[src]}"
+              for src in sorted(pace_skipped)]
+    if pace_problems:
+        L += ["---", "**`_cadence` is malformed — the platforms below are "
+                     "being polled every run:**"] + \
+             [f"- ⚠️ {p}" for p in pace_problems]
+    if retried:
+        L += ["---", "**Retried — boards not read in full at their last "
+                     "attempt:**"]
+        for src in sorted(retried):
+            got = collections.Counter(
+                what for what, _ in read_now.get(src, {}).values())
+            L.append(f"- {src}: {len(retried[src])} boards — "
+                     f"{got[reads.FULL]} now read in full, "
+                     f"{got[reads.PART]} in part, "
+                     f"{got[reads.REFUSED]} refused again")
+    if retry_problems:
+        L += ["---", "**`retry_hours` is malformed — no board is being "
+                     "retried:**"] + [f"- ⚠️ {p}" for p in retry_problems]
+    L += slow_down_lines(fetchcore.backing_off(), quiet)
+    L += unchanged_lines(fetchcore.COND)
     if errors:
-        L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
-             [f"- {e}" for e in errors]
+        # A bot challenge and a dead token are the same string to the eye -
+        # "HTTPError" - and they need OPPOSITE remedies. board_health has
+        # split them since 2026-11-21; this footer had not, so every
+        # challenged Workday tenant was being filed under "dead boards" with
+        # an instruction to re-point or prune it. Following that advice would
+        # have deleted 40-odd working boards.
+        dead, challenged, slowed = split_errors(errors)
+        if slowed:
+            L += ["---", "**Refused with HTTP 429 — live boards, asked too "
+                         "often. Do NOT prune:**"] + [f"- {e}" for e in slowed]
+        if dead:
+            L += ["---", "**Dead boards — run `discover.py --verify --add`:**"] + \
+                 [f"- {e}" for e in dead]
+        if challenged:
+            L += ["---", f"**{len(challenged)} boards served a BOT CHALLENGE "
+                         f"(`{CF_MITIGATED}`) — the tokens are "
+                         f"fine. Do NOT prune and do NOT re-pace; pacing "
+                         f"cannot clear a challenge:**"] + \
+                 [f"- {e}" for e in challenged]
+    if WD_READS:
+        # How each Workday tenant was read. Worth a line in every footer
+        # because the choice is made per tenant from what the tenant says at
+        # request time - whether the full board fits, whether it answers at
+        # all - so it cannot be read off the config, and a quiet slide from
+        # "full" back to "keywords" across the board is the signature of the
+        # Cloudflare challenge spreading.
+        full = sorted(n for n, how, _ in WD_READS if how == "full")
+        fell = sorted((n, why) for n, how, why in WD_READS if how != "full")
+        L += ["---", f"**Workday: {len(full)} of {len(WD_READS)} tenants read "
+                     f"in full, {len(fell)} fell back to keyword terms.**"]
+        if fell:
+            why_counts = collections.Counter(w for _, w in fell)
+            L += [f"- {n}× {w}" for w, n in why_counts.most_common()]
     if WD_TRUNCATED:
         L += ["---", "**Workday queries truncated — postings were not read. "
                      "Give the target a higher `max_pages` if the term is "
@@ -1852,7 +2581,8 @@ def main():
             print("\n>> --notify needs a topic: write one to radar/.ntfy_topic "
                   "or set RADAR_NTFY_TOPIC")
         else:
-            worth = [j for j in show if j["score"] >= a.notify_min_score]
+            worth = [j for j in show
+                     if j["score"] >= a.notify_min_score or j.get("force")]
             n = notify(worth, topic)
             if n:
                 print(f"\n>> pushed {n} notification(s) to ntfy topic {topic[:6]}…")
@@ -1883,7 +2613,7 @@ def main():
             track_failed = True
             n = 0
             print(f"\n>> WARNING: could not lock the tracker ({e}). "
-                  f"{len([j for j in show if j['score'] >= a.track_min_score])} "
+                  f"{len([j for j in show if j['score'] >= a.track_min_score or j.get('force')])} "
                   f"posting(s) were NOT written to applications.md"
                   + (" and notifications for them have already been sent."
                      if a.notify else "."), file=sys.stderr)
@@ -1902,7 +2632,20 @@ def main():
     return 1 if track_failed else 0
 
 
+def share_http_state():
+    """Let every lane share what the hosts have told us.
+
+    Called from the command line only, never from main(): a test that drives
+    main() with fake adapters must not be able to write a wait or a cached
+    body where the real lanes will read it.
+    """
+    fetchcore.share_backoff(BACKOFF_FILE)
+    fetchcore.use_cache(HTTP_CACHE)
+    fetchcore.prune_cache()
+
+
 if __name__ == "__main__":
+    share_http_state()
     try:
         sys.exit(main() or 0)
     except KeyboardInterrupt:

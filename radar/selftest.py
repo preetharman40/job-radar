@@ -31,6 +31,7 @@ Exit status is the number of failed checks, so `selftest.py && git commit`
 works. Standard library only.
 """
 import argparse
+import collections
 import tempfile
 import copy
 import ast
@@ -43,6 +44,7 @@ import shutil
 import subprocess
 import sqlite3
 import sys
+from datetime import datetime, timezone
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -253,14 +255,27 @@ def _rule_guards():
 
 @check(1, "logrotate config is valid")
 def _logrotate():
+    conf = os.path.join(HERE, "logrotate.conf")
     state = "/tmp/.selftest-lr.state"
-    rc, out = sh("/usr/sbin/logrotate", "--debug", "--state", state,
-                 os.path.join(HERE, "logrotate.conf"))
+    rc, out = sh("/usr/sbin/logrotate", "--debug", "--state", state, conf)
     errs = [l for l in out.splitlines() if l.startswith("error:")]
     for p in (state,):
         if os.path.exists(p):
             os.remove(p)
-    return not errs, "no errors" if not errs else "; ".join(errs)
+    if errs:
+        return False, "; ".join(errs)
+    # Valid syntax is not the same as valid HERE. logrotate takes absolute
+    # paths and has no variables, so the committed file names one machine's
+    # directory; in any other clone the globs match nothing and logrotate
+    # exits 0 having rotated nothing. That is a silent failure of exactly the
+    # kind the rotation exists to prevent, and it passes a syntax check, so
+    # assert the stanzas name THIS checkout.
+    stanzas = re.findall(r"^(/\S+)\s*\{", open(conf).read(), re.M)
+    wrong = [p for p in stanzas if os.path.dirname(p) != HERE]
+    if wrong:
+        return False, (f"{len(wrong)} stanza(s) point elsewhere "
+                       f"({os.path.dirname(wrong[0])}) - run ./mklogrotate.sh")
+    return True, f"no errors, {len(stanzas)} stanzas rotate this checkout"
 
 
 @check(1, "unit tests for the pure functions")
@@ -316,9 +331,18 @@ def _interface():
 
     WATCHED = {"job_radar": job_radar, "fetchcore": fetchcore,
                "adapters": adapters, "logq": logq}
+    # The tailor tool is a separate checkout that reads job_radar, so its two
+    # entry points are scanned by the same boundary rule. It used to be named
+    # by absolute path, which meant this check silently scanned nothing on any
+    # machine but the author's. Derived from HERE instead, and overridable, so
+    # a clone that has the sibling gets the check and one that does not simply
+    # scans fewer files - the loop below already skips a path that is absent.
+    tailor = os.environ.get(
+        "RADAR_TAILOR_DIR",
+        os.path.normpath(os.path.join(HERE, "..", "..", "tailor")))
     files = sorted(glob.glob(os.path.join(HERE, "*.py")) +
-                   ["/home/harman/devops/tailor/gaps.py",
-                    "/home/harman/devops/tailor/tailor.py"])
+                   [os.path.join(tailor, "gaps.py"),
+                    os.path.join(tailor, "tailor.py")])
     # job_radar and fetchcore define their own surfaces, and this checker has
     # to read __all__ and _MODULES to do the checking, so all three would flag
     # themselves.
@@ -455,7 +479,8 @@ def _generated():
     the fast lane's board list has to travel with the code.
     """
     want = ["radar/boards_added.log", "radar/digest.md", "radar/events.jsonl",
-            "radar/radar.log", "radar/fast.log"]
+            "radar/radar.log", "radar/fast.log", "radar/.heartbeat",
+            "radar/.backoff.json", "radar/.httpcache/x.json.gz"]
     bad = []
     for f in want:
         rc, _ = sh("git", "check-ignore", "-q", f, cwd=ROOT)
@@ -524,6 +549,18 @@ def _alerting():
 
 # ------------------------------------------------------------------- 3 DATA --
 
+@check(2, "off-VM heartbeat is armed")
+def _heartbeat():
+    """Past HEARTBEAT_MIN the alert has already fired, or was never set."""
+    sys.path.insert(0, HERE)
+    import notify_send as ns
+    age = ns.heartbeat_age()
+    if age is None:
+        return False, "ntfy has never accepted a beat"
+    return age < ns.HEARTBEAT_MIN, (f"last beat {age:.0f} min ago, alert "
+                                    f"after {ns.HEARTBEAT_MIN}")
+
+
 @check(3, "database passes integrity_check")
 def _db():
     try:
@@ -539,13 +576,25 @@ def _db():
 def _tables():
     want = {"seen", "live", "sweeps", "dismissed", "tracked_live",
             "board_health", "mail_seen", "mail_role", "employer_board",
-            "nearmiss", "nearmiss_loc"}
+            "nearmiss", "nearmiss_loc", "pending_jd", "abroad_no",
+            "board_reads", "dismissed_job"}
     c = sqlite3.connect(f"file:{os.path.join(HERE, 'seen.sqlite3')}?mode=ro",
                         uri=True)
     have = {r[0] for r in c.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     missing = want - have
     return not missing, f"{len(want)} tables" if not missing else f"MISSING {missing}"
+
+
+@check(3, "no posting is stuck waiting for its description")
+def _pending():
+    import pending
+    rows = pending.load(os.path.join(HERE, "seen.sqlite3"))
+    late = pending.stuck(rows, datetime.now(timezone.utc)
+                         .isoformat(timespec="seconds"))
+    return not late, (f"{len(rows)} waiting, none over {pending.STUCK_HOURS}h"
+                      if not late else
+                      f"{len(late)} held over {pending.STUCK_HOURS}h")
 
 
 @check(3, "board lists are sane and fast is a subset of targets")
@@ -569,6 +618,325 @@ def _boards():
         if extra:
             problems.append(f"fast.json {k} has boards absent from targets: {extra[:3]}")
     return not problems, f"targets {nt}, fast {nf}" if not problems else "; ".join(problems)
+
+
+@check(3, "any accepted refusals are bounded and justified")
+def _accepted():
+    """The one suppression whose failure mode is silence.
+
+    A pause and a cadence stop or reduce polling, and their cost shows up as
+    a gap in a footer. An acceptance keeps polling, keeps being refused, and
+    agrees not to say so - so a wrong one is invisible by construction. Five
+    things fail:
+
+      * a malformed entry, which means NOT accepted, so the alert fires while
+        the config claims it is handled.
+      * an expiry more than MAX_ACCEPT_DAYS out. The design rests on coming
+        back loudly whether or not anyone remembers to review it.
+      * a ceiling of 0 or a missing one. An accepted condition is accepted at
+        its measured size; without a ceiling a refusal rate that triples is
+        still "expected".
+      * a `why` too short to be a reason. The next reader is the person
+        deciding whether this is still true.
+      * a ceiling outside the arithmetic of the condition being accepted, in
+        EITHER direction. Below the worst case, the known condition breaches
+        the envelope and fires exactly the alert this entry exists to
+        suppress. Above twice it, nothing can ever breach, which is the same
+        silence the entry is most constrained against - and is worse, because
+        the config still reads as bounded. Both have shipped here. See the
+        arithmetic below.
+    """
+    MAX_ACCEPT_DAYS = 30
+    MIN_WHY = 60
+    # The daily lane fires twice an hour, at :07 and :37, so a platform on a
+    # _cadence of N hours is polled 2N times a day, not N. Getting this wrong
+    # is half of how the first ceilings came out too low.
+    RUNS_PER_HOUR = 2
+    import datetime as _dt
+    sys.path.insert(0, HERE)
+    import adapters
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+
+    def worst_lines(src):
+        """Refusal LINES in one fully refused run - the unit the ceilings are
+        compared against, which is NOT requests.
+
+        Both counters read the digest text rather than the wire: cronwrap.sh
+        and ratecheck.py regex `HTTP Error 429` out of a lane log, and the
+        sweep appends exactly one error line per task (job_radar.py:1716)
+        however many requests that task made behind it. So a fully dark run
+        is one line per task, and `expand` decides how many tasks a board
+        entry becomes: 50 Workday tenants were 650 tasks until 2026-11-24 and
+        are 50 since. Derived from the live board list and the live expand,
+        because both have moved under these ceilings already - the board list
+        once, the fan-out once, in opposite directions.
+        """
+        return sum(len(adapters.expand(src, tok)) for tok in (t.get(src) or []))
+    live, problems = jr.accepted_refusals(t)
+    raw = {k: v for k, v in (t.get(jr.ACCEPT_KEY) or {}).items()
+           if not k.startswith("_")}
+    now = _dt.datetime.now(_dt.timezone.utc)
+
+    # Every entry PRESENT, not only the ones in force. An expiry lapsing is
+    # the design working (see accepted_refusals), but the ceilings on a
+    # lapsed entry still have to be right, because renewing one is a one-word
+    # edit to `until` and nothing would re-check the numbers it carries.
+    # Malformed entries are already complaints from accepted_refusals; they
+    # are skipped here rather than crashing the check that reports them.
+    KEYS = ("until", "why", "ceiling_per_run", "ceiling_per_day")
+    checkable = {
+        src: spec for src, spec in raw.items()
+        if isinstance(spec, dict) and not (set(KEYS) - set(spec))
+        and all(isinstance(spec[k], int) and not isinstance(spec[k], bool)
+                for k in ("ceiling_per_run", "ceiling_per_day"))
+        and isinstance(spec["until"], str)}
+
+    for src, spec in sorted(checkable.items()):
+        when = _dt.datetime.fromisoformat(spec["until"].replace("Z", "+00:00"))
+        days = (when - now).total_seconds() / 86400.0
+        if days > MAX_ACCEPT_DAYS:
+            problems.append(f"{src} accepted {days:.0f} days out, over the "
+                            f"{MAX_ACCEPT_DAYS}-day ceiling")
+        if len(str(spec.get("why", ""))) < MIN_WHY:
+            problems.append(f"{src}: why is {len(str(spec.get('why','')))} "
+                            f"chars, needs {MIN_WHY}")
+        # The fifth failure mode, and the only one that has shipped here
+        # twice - in both directions.
+        #
+        # TOO LOW (live 2026-11-22): 500 per run, sized from the worst day on
+        # record, 467. An observed day is the LUCKY case, because the
+        # challenge is per request and some queries get through, so the
+        # arithmetic worst case - every tenant challenged on every one of 13
+        # terms, 650 - sat above the ceiling and a fully dark day would have
+        # read as an escalation.
+        #
+        # TOO HIGH (live 2026-11-24, found 2026-11-25): 700 per run, sized as
+        # 50 tenants x 14 REQUESTS. The counters have never counted requests
+        # (see worst_lines), and the same day's read change collapsed 13
+        # tasks per tenant to one, so the counter's own maximum fell to 50
+        # while the ceiling stood at 700. An unreachable ceiling is the
+        # failure mode this whole entry is constrained against: silence that
+        # looks like a bound.
+        #
+        # Hence a window, not a floor: at least the worst case, under twice
+        # it. Both ends derived from config, so neither can fall behind the
+        # board list or the task fan-out.
+        worst_run = worst_lines(src)
+        if worst_run and spec["ceiling_per_run"] < worst_run:
+            problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
+                            f"is under the {worst_run} of a fully refused run")
+        elif worst_run and spec["ceiling_per_run"] >= worst_run * 2:
+            problems.append(f"{src}: ceiling_per_run {spec['ceiling_per_run']} "
+                            f"is over twice the {worst_run} of a fully refused "
+                            f"run, so no run can ever breach it")
+        polls = jr.polls_per_day((t.get(jr.PACE_KEY) or {}).get(src),
+                                 RUNS_PER_HOUR)
+        worst_day = worst_run * polls if polls else 0
+        if worst_day and spec["ceiling_per_day"] < worst_day:
+            problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
+                            f"is under the {worst_day} of a fully refused day "
+                            f"({polls} polls)")
+        elif worst_day and spec["ceiling_per_day"] >= worst_day * 2:
+            problems.append(f"{src}: ceiling_per_day {spec['ceiling_per_day']} "
+                            f"is over twice the {worst_day} of a fully refused "
+                            f"day ({polls} polls), so no day can ever breach it")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not raw:
+        return True, "nothing accepted"
+    # LAPSED is said out loud rather than reported as "none in force": the
+    # entry is still the record of the decision, the alert is back on, and
+    # the reader needs to know which of the two it is looking at.
+    return True, "; ".join(
+        f"{src} {'until' if src in live else 'LAPSED'} {spec['until'][:10]} "
+        f"(run {spec['ceiling_per_run']}>={worst_lines(src)} lines"
+        f", day {spec['ceiling_per_day']})"
+        for src, spec in sorted(checkable.items()))[:140] or \
+        "entries present but none readable"
+
+
+# Pulled out of _dark so it can be tested against an actual blackout rather
+# than only read. A selftest check reads HERE and the live database, so a test
+# that wanted to see 59 of 59 dark would have to fake one or the other; this
+# takes the rows.
+DARK_MIN_BOARDS = 10
+DARK_FRAC = 0.9
+
+
+def dark_verdict(rows, min_boards=DARK_MIN_BOARDS, frac=DARK_FRAC):
+    """(platform, errors) rows -> (ok, detail). See _dark for the reasoning."""
+    if not rows:
+        return True, "board_health has no rows yet - nothing to judge"
+    tot, bad = collections.Counter(), collections.Counter()
+    for plat, errs in rows:
+        tot[plat] += 1
+        if (errs or 0) > 0:
+            bad[plat] += 1
+    judged = {p: n for p, n in tot.items() if n >= min_boards}
+    if not judged:
+        return True, f"no platform has {min_boards} boards yet"
+    dark = sorted((p, bad[p], n) for p, n in judged.items()
+                  if bad[p] >= n * frac)
+    if dark:
+        return False, "DARK: " + "; ".join(
+            f"{p} {b}/{n} boards failing their last check" for p, b, n in dark)
+    worst = max(sorted(judged), key=lambda p: bad[p] / tot[p])
+    return True, (f"worst {worst} {bad[worst]}/{tot[worst]} "
+                  f"({bad[worst] / tot[worst]:.0%}) of {len(judged)} "
+                  f"platforms judged")
+
+
+@check(3, "no platform has gone dark")
+def _dark():
+    """The gap the ceilings cannot cover: a platform that refuses EVERYTHING.
+
+    Asked on 2026-12-14 - what happens if all 59 Workday tenants go dark? -
+    and the answer was nothing, for up to three days. All three existing
+    alarms measure the wrong side of the coin:
+
+      * the accepted-refusal ceilings bound REFUSALS, and they were sized to
+        tolerate a fully dark platform on purpose. A dark run is exactly one
+        line per task, 59 of them, and ratecheck tests `> ceiling_per_run`
+        against a ceiling of 59 - so with 59 tenants the per-run ceiling is
+        not merely unapproached but unreachable. That is the entry working as
+        designed; it is also why it can never report this.
+      * floorcheck bounds the SHORTLIST, and Workday is worth about 19% of a
+        paced run (median 184 with it, 149 without, over 1,196 runs). It
+        needs a 60% collapse sustained across three runs.
+      * board_health bounds CONSECUTIVE FAILURES PER BOARD, at 3+, and runs
+        `50 6 * * 1-5`. A Friday-evening blackout is first named Monday
+        06:50.
+
+    Nothing bounded COVERAGE - how many of a platform's boards actually
+    answered. So this does.
+
+    It counts failures rather than postings because last_count is
+    deliberately sticky: board_health updates only `errors` and `checked` on
+    a failed sample, and board_health.py's own comment explains why - on
+    2026-11-18 RBC, BMO, TD Bank and CIBC each still held last_count=300
+    through an IP-wide throttle, and that stickiness is what stopped the four
+    best boards on the radar being pruned. A metric built on it would be
+    blind here by construction.
+
+    DARK_FRAC is 0.9 because a near-total blackout is the thing worth saying
+    and a partial one is already normal. Measured 2026-12-14: workday is the
+    worst platform in the table at 32 of 59 failing (54%), wpjobs is 1 of 2
+    and excluded by MIN_BOARDS, and every other platform is at or under 1.9%.
+    Across 49 board_health runs on record the whole radar's fetch errors
+    peaked at 43, so even crediting every one of them to Workday the high
+    water mark is 73% - 17 points below this floor. A blackout is 100%.
+
+    MIN_BOARDS is 10 for floorcheck's reason: a fraction of 2 is not a
+    fraction, and wpjobs at 1 of 2 would fire on a single throttled board.
+
+    Staleness is NOT checked here on purpose. If board_health has not run,
+    the watchdog's sweep-recency check and board_health's own last-sweep line
+    say so, and a second voice saying it adds nothing.
+    """
+    c = sqlite3.connect(f"file:{os.path.join(HERE, 'seen.sqlite3')}?mode=ro",
+                        uri=True)
+    try:
+        rows = list(c.execute("SELECT platform, errors FROM board_health"))
+    except sqlite3.Error as e:
+        return False, f"cannot read board_health ({e})"
+    return dark_verdict(rows)
+
+
+def snapshot_age(taken, now=None):
+    """'taken 33h ago, Fri 06:53' for morning_check's coverage line.
+
+    board_health runs on weekday mornings only, so its snapshot is up to
+    three days old by Monday and was being read as the present."""
+    if not taken:
+        return "never taken"
+    try:
+        when = datetime.fromisoformat(taken.replace("Z", "+00:00"))
+    except ValueError:
+        return f"taken at an unreadable time: {taken!r}"
+    now = now or datetime.now(timezone.utc)
+    hours = (now - when).total_seconds() / 3600
+    local = when.astimezone().strftime("%a %H:%M")
+    age = f"{hours:.0f}h ago" if hours >= 1 else "under an hour ago"
+    return f"taken {age}, {local}" + (" - STALE" if hours > 24 else "")
+
+
+@check(3, "any platform cadence is well-formed and leaves coverage")
+def _cadence():
+    """A reduced cadence is a deliberate suppression too, so same contract.
+
+    Three things fail:
+
+      * a malformed `_cadence` entry, which fails toward polling every run -
+        so the footprint reduction silently does not happen.
+      * fewer than MIN_SLOTS hours. One slot a day means a single missed cron
+        run blinds the platform for 24 hours with nothing going red; two is
+        the floor at which the mechanism tolerates one failure.
+      * a paced platform with no boards left in targets.json, which is a
+        deletion wearing the costume of a cadence - the same failure the
+        pause check guards against.
+    """
+    MIN_SLOTS = 2
+    sys.path.insert(0, HERE)
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    _, problems = jr.paced_sources(t)
+    # A malformed retry_hours sends no retries, so the config would promise
+    # a second chance that never happens.
+    problems = problems + jr.retry_sources(t)[1]
+    raw = t.get(jr.PACE_KEY) or {}
+    paced = {k: v for k, v in raw.items() if not k.startswith("_")}
+    for src, spec in sorted(paced.items()):
+        hours = (spec or {}).get("hours") if isinstance(spec, dict) else None
+        if isinstance(hours, list) and 0 < len(hours) < MIN_SLOTS:
+            problems.append(f"{src} polls only {len(hours)}x a day - one "
+                            f"missed run blinds it for a day")
+        if not t.get(src):
+            problems.append(f"{src} is paced but has no boards in targets")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not paced:
+        return True, "nothing paced"
+    return True, "; ".join(
+        f"{src} polls in {len(spec['hours'])} hours/day "
+        f"({len(t.get(src, []))} boards)"
+        for src, spec in sorted(paced.items()))[:140]
+
+
+@check(3, "any platform pause is well-formed and time-boxed")
+def _pause():
+    """A pause is a deliberate suppression, so it is reported, not failed on.
+
+    Two things DO fail, because both defeat the point of the mechanism:
+
+      * a malformed `_paused` entry, which fails toward polling - so the
+        platform is NOT paused while the config says it is, and the only way
+        to find out is to read a sweep footer.
+      * a pause more than MAX_PAUSE_DAYS out. The design rests on expiring by
+        itself so a forgotten pause heals; a pause set years ahead is a
+        deletion wearing the costume of a pause, and 50 boards vanish with
+        nothing ever going red.
+    """
+    MAX_PAUSE_DAYS = 14
+    import datetime as _dt
+    sys.path.insert(0, HERE)
+    import job_radar as jr
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    live, problems = jr.paused_sources(t)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    for src, until in sorted(live.items()):
+        when = _dt.datetime.fromisoformat(until.replace("Z", "+00:00"))
+        days = (when - now).total_seconds() / 86400.0
+        if days > MAX_PAUSE_DAYS:
+            problems.append(f"{src} paused {days:.0f} days out, over the "
+                            f"{MAX_PAUSE_DAYS}-day ceiling")
+    if problems:
+        return False, "; ".join(problems)[:140]
+    if not live:
+        return True, "nothing paused"
+    return True, "; ".join(
+        f"{src} paused until {u} ({len(t.get(src, []))} boards)"
+        for src, u in sorted(live.items()))[:140]
 
 
 # ------------------------------------------------------------------ 4 SMOKE --
@@ -612,6 +980,52 @@ def _counts():
                         uri=True)
     return tuple(c.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
                  for t in ("seen", "live", "sweeps"))
+
+
+@check(4, "platforms said to list descriptions really do")
+def _in_list():
+    """Ten platforms were trusted to deliver the description in pass 1. Two
+    never did, and nothing measured it: the postings scored 14 on a title and
+    were never tracked. This reads one live board per such platform and looks
+    at how much text there is beyond the title and location."""
+    import statistics
+    import adapters
+    t = json.load(open(os.path.join(HERE, "targets.json")))
+    bad, ok, skipped = [], [], []
+    for plat in adapters.IN_LIST:
+        if plat in adapters.TITLE_ONLY:
+            skipped.append(plat)
+            continue
+        sizes, err = [], ""
+        for tok in (t.get(plat) or [])[:4]:          # first board with postings
+            try:
+                jobs = adapters.ADAPTERS[plat](adapters.expand(plat, tok)[0])
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"[:80]
+                continue
+            sizes = [len(j["blob"]) - len(j["title"]) - len(j["location"])
+                     for j in jobs]
+            if sizes:
+                break
+        if not sizes:
+            if t.get(plat):
+                bad.append(f"{plat}: no postings to measure {err}".strip())
+            continue
+        # 1000, not 150: Taleo's list carries a 270-character teaser, which
+        # passed the first version of this check and is still not a
+        # description. The real ones measure 3,800 and up.
+        med = int(statistics.median(sizes))
+        (ok if med >= 1000 else bad).append(f"{plat} {med}")
+    # An `html` board is read in pass 2 only if its target says where the
+    # description is on a posting page. One without that is scored on titles.
+    for tg in t.get("html") or []:
+        if not (tg.get("description") or {}).get("start"):
+            bad.append(f"html/{tg.get('name', tg.get('url'))}: "
+                       "no `description` block in its target")
+    note = f"; known title-only: {', '.join(skipped)}" if skipped else ""
+    if bad:
+        return False, ("TITLE ONLY, needs a hydrate: " + "; ".join(bad) + note)
+    return True, "median description chars: " + ", ".join(ok) + note
 
 
 @check(4, "verify_tracked --dry-run writes nothing")
@@ -748,10 +1162,58 @@ def _logq():
 
 @check(4, "ratecheck parses every lane log")
 def _ratecheck():
+    """Does the PARSER still read all three lane logs?
+
+    Deliberately tolerant of rc=1: being throttled is not a parser fault, and
+    the check that fails on rc=1 is _not_throttled below. rc=2 does fail here,
+    because "no sweeps logged" means this never read anything.
+    """
     rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
                  "--days", "3", timeout=120)
-    return rc == 0 and ("rate-limit errors" in out or "no sweeps" in out), \
+    return rc in (0, 1) and "rate-limit errors" in out, \
         (out.strip().splitlines()[-1][:90] if out.strip() else f"rc={rc}")
+
+
+@check(4, "no lane is being rate-limited")
+def _not_throttled():
+    """Are the boards currently refusing our requests?
+
+    Between 2026-11-15 and 2026-11-18 the radar logged 116,471 rate-limit
+    errors against Workday, every sweep lost most of its Workday coverage, and
+    morning_check printed VERDICT: clean three days running. Nothing could fail
+    on it: ratecheck returned 0 whatever it found, and the only check that
+    looked at 429s asserted merely that the parser had produced output.
+
+    Tier 4 ON PURPOSE, which is the opposite of where this started. Tiers 1-3
+    gate commits - the pre-commit hook runs `selftest.py --quick` and refuses
+    the commit if it fails - and being throttled by a third party is a fact
+    about the world, not a defect in the diff. Putting it in tier 3 meant a
+    live incident blocked every commit, including the commit fixing the
+    monitoring, which is precisely when you need to be able to land code.
+
+    So the commit gate stays about code, and the two things that watch the
+    SYSTEM read ratecheck directly and promptly: morning_check.sh section 7
+    (which sets its verdict from this exit code) and watchdog.sh check 5,
+    every 15 minutes off the systemd timer. The weekly ratecheck cron lane
+    stays as the backstop it always was.
+    """
+    rc, out = sh(sys.executable, os.path.join(HERE, "ratecheck.py"),
+                 "--days", "2", "--quiet", timeout=120)
+    if rc == 0:
+        # rc=0 covers three different days now: nothing happened, a throttle
+        # happened and stopped, or the refusals are an accepted condition
+        # inside its ceilings. All three pass; the detail says which, rather
+        # than printing "no lane over its threshold" about a day with 4,439
+        # refusals in it. Any "-- " line ratecheck prints is that explanation.
+        held = next((ln.strip() for ln in out.splitlines()
+                     if ln.strip().startswith("--")), None)
+        return True, (held[:140] if held
+                      else "no lane over its 429 threshold in 2 days")
+    if rc == 1:
+        hit = next((l.strip().lstrip("! ") for l in out.splitlines()
+                    if "!!" in l), out.strip())
+        return False, hit[:140]
+    return False, f"ratecheck could not assess (rc={rc}) {out.strip()[:70]}"
 
 
 # -------------------------------------------------------------------- main --

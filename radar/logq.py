@@ -34,17 +34,22 @@ EVENTS = os.path.join(HERE, "events.jsonl")
 # How often each lane is supposed to run, for --gaps. Taken from the crontab;
 # if you change the schedule, change this, because a gap check that does not
 # know the schedule cannot tell "did not run" from "was not due".
+# The third field is the hours of the day the lane runs between, or None for a
+# lane that fires once per day or less. It exists because the cadence alone
+# cannot say how stale a lane is allowed to look: a lane that only runs 08-18
+# is legitimately 14h old at 08:00, and judging it against its 1h cadence
+# called it overdue every single morning.
 CADENCE = {
-    "fast":      ("every 5 min, 07-19", 5 / 60),
-    "daily":     (":07 and :37, 07-19", 0.5),
-    "verify":    (":25, 08-18", 1.0),
-    "health":    ("06:50 Mon-Fri", 24.0),
-    "inbox":     ("19:52 daily", 24.0),
-    "backup":    ("18:40 daily", 24.0),
-    "ratecheck": ("07:40 Mondays", 168.0),
-    "prune":     ("03:40 Sundays", 168.0),
-    "refresh":   ("05:10 Sundays", 168.0),
-    "logrotate": ("03:17 Sundays", 168.0),
+    "fast":      ("every 5 min, 07-19", 5 / 60, (7, 19)),
+    "daily":     (":07 and :37, 07-19", 0.5, (7, 19)),
+    "verify":    (":25, 08-18", 1.0, (8, 18)),
+    "health":    ("06:50 Mon-Fri", 24.0, None),
+    "inbox":     ("19:52 daily", 24.0, None),
+    "backup":    ("18:40 daily", 24.0, None),
+    "ratecheck": ("07:40 Mondays", 168.0, None),
+    "prune":     ("03:40 Sundays", 168.0, None),
+    "refresh":   ("05:10 Sundays", 168.0, None),
+    "logrotate": ("03:17 Sundays", 168.0, None),
 }
 
 # logq owns the event log, so floorcheck.py reads it from here rather than
@@ -52,7 +57,8 @@ CADENCE = {
 # walk is load-bearing, and a duplicate of it would go stale at the first
 # logrotate. Declaring the surface puts the dependency under selftest's
 # boundary check instead of leaving it as a reach-in.
-__all__ = ["CADENCE", "EVENTS", "load"]
+__all__ = ["CADENCE", "EVENTS", "gaps", "load", "main", "overdue_limit",
+           "scheduled_silence"]
 
 
 def _sources():
@@ -167,14 +173,67 @@ def lane(rows, name):
               + "".join(f"{r.get(c, '-'):>10}" for c in cols))
 
 
-def gaps(rows, days):
+def scheduled_silence(a, b, window, weekdays=False):
+    """-> hours between `a` and `b` in which a lane was due to be running.
+
+    Silence only means something while a lane is scheduled. Cron reads the
+    window in local time and "7-19" includes all of hour 19, so a day's
+    window is [07:00, 20:00). `weekdays` drops Saturday and Sunday, for the
+    one lane whose schedule does.
+    """
+    start, end = window or (0, 23)
+    a, b = a.astimezone(), b.astimezone()
+    total, day = 0.0, a.date()
+    while day <= b.date():
+        if not (weekdays and day.weekday() >= 5):
+            # Built from naive local time and then resolved, so a day that
+            # changes the clocks still opens and closes on the wall clock.
+            mid = datetime(day.year, day.month, day.day)
+            lo = max(a, (mid + timedelta(hours=start)).astimezone())
+            hi = min(b, (mid + timedelta(hours=end + 1)).astimezone())
+            total += max(0.0, (hi - lo).total_seconds())
+        day += timedelta(days=1)
+    return total / 3600
+
+
+def overdue_limit(hours, window):
+    """-> SCHEDULED hours of silence a lane may show before it is overdue.
+
+    This used to return wall-clock hours, with the overnight gap added on for
+    a windowed lane: 13h for fast and daily. That stopped the false alarm
+    every morning, but it allowed the overnight gap at midday too. On
+    2026-12-16 the VM was off from 11:55 to 15:38, 56 runs were missed, and
+    --gaps said every lane had run within its expected interval.
+
+    Compared against scheduled_silence() the night costs nothing, so the
+    limit can be tight. Over the 9,745 runs on record by then, every honest
+    gap was exactly one cadence and the only two longer ones were real
+    outages of 3.75h and 5.33h. The 1h floor keeps one slow or skipped
+    5-minute tick from being reported.
+    """
+    return hours * 2.5 if window is None else max(hours * 2.5, 1.0)
+
+
+# How far before the window --gaps reads, so a gap that began before it is
+# measured whole instead of from the edge.
+GAP_LOOKBACK_DAYS = 7
+
+
+def gaps(rows, days, now=None):
+    """Print overdue lanes and gaps that have since closed -> True if any.
+
+    `rows` should reach GAP_LOOKBACK_DAYS further back than `days`.
+    """
+    now = now or datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=days)
     by = collections.defaultdict(list)
     for r in rows:
         by[r["label"]].append(r)
-    print(f"  lanes whose last run is overdue for their cadence:\n")
-    found = False
+    print("  lanes whose last run is overdue for their cadence:\n")
+    overdue = False
+    closed = []
     skipped = []
-    for lane_name, (desc, hours) in sorted(CADENCE.items()):
+    for lane_name, (desc, hours, window) in sorted(CADENCE.items()):
         # A window shorter than the cadence cannot prove anything. Asking
         # "did the Sunday lane run?" on a Tuesday with --days 1 is not a
         # question the data can answer, and reporting it as a gap made this
@@ -187,20 +246,37 @@ def gaps(rows, days):
             continue
         rs = by.get(lane_name)
         if not rs:
-            print(f"  {lane_name:11} NO RUNS in {days}d   ({desc})")
-            found = True
+            print(f"  {lane_name:11} NO RUNS on record   ({desc})")
+            overdue = True
             continue
-        age = (datetime.now(timezone.utc) - rs[-1]["_dt"]).total_seconds() / 3600
-        # 2.5x the cadence before calling it overdue: the lanes do not run
-        # overnight, so a 30-minute lane is legitimately 11 hours stale at
-        # 06:00 and a daily one nearly 24.
-        limit = max(hours * 2.5, 13.0 if hours <= 1 else hours * 1.2)
-        if age > limit:
-            print(f"  {lane_name:11} last ran {age:.1f}h ago, expected every "
-                  f"{hours}h   ({desc})")
-            found = True
-    if not found:
+        weekdays = "Mon-Fri" in desc
+        limit = overdue_limit(hours, window)
+        if window is None:
+            # No run anywhere in the window asked about is a gap too, even
+            # when that window is shorter than 2.5 cadences.
+            limit = min(limit, days * 24)
+        last = rs[-1]["_dt"]
+        if scheduled_silence(last, now, window, weekdays) > limit:
+            age = (now - last).total_seconds() / 3600
+            print(f"  {lane_name:11} last ran {age:.1f}h ago   ({desc})")
+            overdue = True
+        # One good run after an outage used to erase it from this report, so
+        # judge the gaps between runs as well as the one still open.
+        if window is not None:
+            for p, q in zip(rs, rs[1:]):
+                if q["_dt"] < cutoff:
+                    continue
+                quiet = scheduled_silence(p["_dt"], q["_dt"], window,
+                                          weekdays)
+                if quiet > limit:
+                    closed.append((lane_name, p["_dt"], q["_dt"], quiet))
+    if not overdue:
         print("  none - every lane has run within its expected interval")
+    if closed:
+        print("\n  gaps that have since closed (scheduled hours with no run):")
+        for name, p, q, quiet in sorted(closed, key=lambda c: (c[1], c[0])):
+            print(f"  {name:11} {p.astimezone():%Y-%m-%d %H:%M} -> "
+                  f"{q.astimezone():%Y-%m-%d %H:%M}   {quiet:.1f}h")
     if skipped:
         need = max(h * 1.5 / 24 for _n, h in skipped)
         print(f"\n  not assessed, window too short to tell ({days}d):")
@@ -208,6 +284,7 @@ def gaps(rows, days):
         # Computed, not guessed: a hint that names a window still too short to
         # answer the question is worse than no hint.
         print(f"    use --days {need:.0f} or more to assess all of these")
+    return overdue or bool(closed)
 
 
 def main():
@@ -218,14 +295,16 @@ def main():
     ap.add_argument("--gaps", action="store_true")
     a = ap.parse_args()
     rows = load(a.days)
-    if not rows:
+    if not rows and not a.gaps:
         return 1
     if a.lane:
         lane(rows, a.lane)
     elif a.failures:
         failures(rows)
     elif a.gaps:
-        gaps(rows, a.days)
+        # Non-zero, because morning_check.sh builds its verdict from exit
+        # codes: printing a gap and returning 0 still ends in "clean".
+        return int(gaps(load(a.days + GAP_LOOKBACK_DAYS), a.days))
     else:
         summary(rows, a.days)
     return 0

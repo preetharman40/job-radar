@@ -22,11 +22,14 @@ python3 serve.py                # web view on :8737
 | `make_fast.py` | Regenerate `fast.json` from a full sweep's digest |
 | `backup.sh` | Daily snapshot of the three unregeneratable files |
 | `board_health.py` | Boards that quietly stopped returning jobs |
+| `reads.py` | When each Workday board was last read in full, from the sweeps themselves |
+| `reposts.py` | Is a mailed job one you already have under a new LinkedIn number? Compares employer, title and location against the tracker, against jobs deleted from it, and against the rest of the run. `--backfill` remembers the deleted jobs an old tracker backup still lists |
 | `verify_tracked.py` | Are the tracked postings still open. linkedin.com and other aggregator hosts are never fetched, so those rows are judged on age alone and labelled `stale` after `AGGREGATOR_STALE_DAYS` (10) — a label, never a deletion |
 | `ratecheck.py` | Did the Workday burst cap hold |
 | `purge_expired.py` | Delete dead postings — keeps anything already applied to |
 | `prune_live.py` | Bound the `live` table — 60-day retention, weekly via cron |
 | `watchdog.sh` | **Is the radar running at all?** systemd USER timer, every 15 min — outside cron, because cron is what it watches. Alerts to your phone |
+| `notify_send.py --heartbeat` | **Is the VM running at all?** The watchdog calls it every run. It schedules a "VM is down" alert on ntfy 45 minutes ahead and each beat pushes it back, so it arrives only when the beats stop |
 | `cronwrap.sh` | Wraps a cron lane and pushes its failure to ntfy. A silent failure is a data gap |
 | `refresh_fast.sh` | Weekly `fast.json` rebuild from a full `--no-claim` sweep (Sun 05:10) |
 | `SUDO_SETUP.md` | The two root commands that let cron be restarted automatically |
@@ -44,7 +47,7 @@ python3 serve.py                # web view on :8737
 | `hunt.py` | Workday / SuccessFactors tenants |
 | `agencies.txt` | Curated staffing-firm list, input for `harvest.py` |
 | `canada_employers.py` | Which companies can legally employ you in Canada |
-| `inbox.py` | Job-alert emails over IMAP — reaches what the poller cannot. `--boards` reads ATS tokens out of the links; `--employers` resolves the employer **by name** for LinkedIn mail, which carries no token at all, and vets each board against the title that was mailed. Runs daily 19:52 with `--notify --track --add-employer-boards`. Nothing is ever dropped from its digest; the push alone is deduped — against the tracker and `dismissed`, against jobs you already applied to, against the same employer having posted that title, and against URLs we have carried longer than `--stale-days` (7). Where `--employers` verifies an employer's board, the row's apply link becomes the employer's own ATS URL instead of the unverifiable linkedin.com one, so `verify_tracked` can detect expiry |
+| `inbox.py` | Job-alert emails over IMAP — reaches what the poller cannot. `--boards` reads ATS tokens out of the links; `--employers` resolves the employer **by name** for LinkedIn mail, which carries no token at all, and vets each board against the title that was mailed. Runs daily 19:52 with `--notify --track --add-employer-boards`. Nothing is ever dropped from its digest; the push alone is deduped — against the tracker and `dismissed`, against jobs you already applied to, against the same employer having posted that title, and against URLs we have carried longer than `--stale-days` (7), and against **reposts**: the same employer, title and location as a tracker row or a deleted job, under a new link, for `--repost-days` (60). Mail read on an earlier night is skipped from its Message-ID header without downloading the body. Where `--employers` verifies an employer's board, the row's apply link becomes the employer's own ATS URL instead of the unverifiable linkedin.com one, so `verify_tracked` can detect expiry |
 | `hn.py` | Hacker News "Who is hiring?" |
 | `signals.py` | Funding rounds, before the requisition exists |
 
@@ -71,6 +74,13 @@ private or absent from the owning module's `__all__`.
 | `targets.json` | 562 boards + 85 DevOps-vendor tags. A platform entry may carry per-target options — e.g. SuccessFactors `"feed": true` polls the whole board from one RSS request instead of scraping the search page |
 | `fast.json` | The productive subset — generated, not hand-edited |
 | `seen.sqlite3` | Local memory. Delete and re-`--seed` to reset. |
+| `seen.sqlite3` → `pending_jd` | Postings whose description would not load. Held out of `seen`, retried at every poll of their platform, and filed anyway after 24h. `./pending.py` lists them |
+| `seen.sqlite3` → `abroad_no` | US remote postings whose description was read and does not open the role to Canada. Not fetched again for 14 days. Separate from `seen`, which means the radar showed you the posting |
+| `.backoff.json` | Hosts that answered a real HTTP 429 and the time each asked us to stay away until (`Retry-After`, or 15 minutes doubling to 6 hours when it gave none). Every sweep and the health check read it before sending anything, so no request goes to a host that asked for quiet. A Cloudflare bot challenge is not recorded here: waiting does not clear one. Gitignored |
+| `.httpcache/` | The last listing each Greenhouse, Lever and SmartRecruiters board sent, with its ETag. The next read sends the ETag and an unchanged board answers 304 with no body. A copy older than 6 hours is not offered, so every board is still downloaded whole at least that often. Safe to delete at any time. Gitignored |
+| `seen.sqlite3` → `dismissed_job` | What each job deleted in the web app **was** — employer, title, location, source, date — beside `dismissed`, which holds only its link. LinkedIn gives a repost a new link, so the link alone let a deleted job straight back in. Read by `inbox.py` through `reposts.py`; forgotten after 60 days |
+| `seen.sqlite3` → `board_reads` | For each Workday board: the last attempt, the last read of any kind, and the last read **in full**. Written by every sweep that polls it. Decides which boards are retried between slots, and feeds the morning check. `./reads.py` prints it |
+| `adapters.IN_LIST` | The six platforms trusted to carry the description in their list response. Selftest measures one live board for each. Rippling, Oracle, Taleo and the `html` board were on this list wrongly until December 2026 and now fetch the description per finalist |
 | `.ntfy_topic` | Push topic — **this string is a password** |
 | `inbox.json` | IMAP **app password** |
 

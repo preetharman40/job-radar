@@ -15,6 +15,8 @@ what its public JSON endpoint is, including platforms this radar can't poll yet
 
 import argparse
 import concurrent.futures as cf
+import glob
+import gzip
 import json
 import os
 import re
@@ -24,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGETS = os.path.join(HERE, "targets.json")
@@ -139,6 +141,55 @@ LEGAL_SUFFIX = re.compile(
     r"[\s,]*\b(?:inc|llc|l\.l\.c|ltd|ltda|limited|corp|corporation|co|company"
     r"|llp|lp|plc|gmbh|s\.a|sa|srl|pvt|pte|bv|nv|ag|ab|oy|a/s|as|sas|kk)\b\.?[\s.]*$",
     re.I)
+
+
+# Descriptive words a company drops from its OWN board slug. The exact
+# inverse of the tier-2 embellishments below, which append "software",
+# "labs" and "technologies" but never take them off - an asymmetry that cost
+# us a board. "Safe Software" is `safe` on Ashby, with four Canada-wide
+# DevOps reqs on it, and `discover.py --company "Safe Software"` reported no
+# hits for as long as the radar existed because it only ever tried
+# safesoftware and safe-software.
+#
+# This is the probe the file's own comment below warns about, so it is NOT
+# treated like the others: a stripped token is a GUESS AT A GENERIC WORD, and
+# generic words are what landed five Recruitee demo accounts in targets.json
+# (see _recruitee_note). So `shortened` is kept separate from `variants`,
+# probed only after the honest tokens come up empty, and a hit from it is
+# never added on the strength of the status code - it has to pass the same
+# title-overlap identity test that caught ashby/crux and greenhouse/bold
+# masquerading as other companies, or be confirmed by hand with --url.
+DESCRIPTOR_SUFFIX = re.compile(
+    r"[\s,]*\b(?:software|technologies|technology|labs|systems|solutions|"
+    r"group|holdings|digital|networks|industries|international|services|"
+    r"consulting|partners|ventures|analytics|interactive|studios)\b\.?[\s.]*$",
+    re.I)
+
+
+def shortened(name):
+    """-> board tokens for `name` with its trailing descriptor words removed.
+
+    Empty when stripping changes nothing, which is the common case. One or
+    two tokens otherwise - never the nine that tier 2 adds - so paying for
+    this after a miss costs about four requests, not forty.
+    """
+    bare = name
+    while True:
+        cut = LEGAL_SUFFIX.sub("", bare).strip()
+        if cut == bare or not cut:
+            break
+        bare = cut
+    short = bare
+    while True:
+        cut = DESCRIPTOR_SUFFIX.sub("", short).strip()
+        if cut == short or not cut:
+            break
+        short = cut
+    if short.lower() == bare.lower():
+        return []
+    out = {re.sub(r"[^a-z0-9]+", "", short.lower()),
+           re.sub(r"[^a-z0-9]+", "-", short.lower()).strip("-")}
+    return sorted(x for x in out if 2 < len(x) < 40)
 
 
 def variants(name, tier=1):
@@ -543,10 +594,19 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     # own adapter, which is the one that has to agree with what the sweep will
     # see. One expensive call per employer instead of up to 36.
     hits, done = [], set()
-    for tier in (1, 2):
-        if tier == 2 and (hits or not tier2):
+    for tier in (1, 2, 3):
+        if tier > 1 and hits:
             break
-        pairs = [(p, t) for t in variants(name, tier) for p in PROBES
+        # Tier 2 is ~80% of a miss's requests and the nightly caller declines
+        # it. Tier 3 is NOT gated the same way: stripping a descriptor yields
+        # one or two tokens where tier 2 adds nine, so it costs about four
+        # requests on an employer nobody could resolve anyway - and here it is
+        # safe to pay for, because this caller has mailed titles and the
+        # title-overlap test below decides identity rather than the token.
+        if tier == 2 and not tier2:
+            continue
+        cands = shortened(name) if tier == 3 else variants(name, tier)
+        pairs = [(p, t) for t in cands for p in PROBES
                  if t not in have.get(p, ()) and (p, t) not in done]
         done |= set(pairs)
         with cf.ThreadPoolExecutor(8) as ex:
@@ -564,13 +624,33 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     # Prefer the board with the most postings when a name answers on more than
     # one platform: a company that migrated ATS often leaves the old token
     # answering with a handful of stale reqs.
+    # Most postings first, but NOT most postings only: when one token answers
+    # on several platforms the biggest board can be the wrong company, and
+    # taking it on size alone throws the right one away unexamined. `safe`
+    # answers on Ashby with 25 postings and on Lever with 16, and the Lever
+    # board belongs to someone else - today Ashby wins on count, which is
+    # luck, not a rule. Tier 3 probes deliberately generic tokens, so this
+    # collision is now the expected case rather than a curiosity.
+    #
+    # So the identity test, not the posting count, picks the winner: walk the
+    # hits in size order and keep the first one a mailed title confirms. The
+    # cost is bounded and usually zero - one hit is the common case, and a
+    # second adapter read is only paid when the first candidate FAILS
+    # identity, which is exactly when it is worth paying.
     hits.sort(reverse=True)
-    _n, p, t = hits[0]
-    posts = board_postings(p, t) or []
-    if not posts:
-        return "dead", p, t, [], None
+    best = None
+    for _n, p, t in hits[:3]:
+        posts = board_postings(p, t) or []
+        if not posts:
+            best = best or ("dead", p, t, [], None)
+            continue
+        mt, bt = title_overlap(mail_titles, [j.get("title", "") for j in posts])
+        if mt:
+            break
+        best = best or ("unverified", p, t, posts, None)
+    else:
+        return best or ("dead", None, None, [], None)
     titles = [j.get("title", "") for j in posts]
-    mt, bt = title_overlap(mail_titles, titles)
     # title_match's second argument is the COMPANY, not the platform: it is
     # what decides is_vendor, and a vendor-family title only counts at a
     # vendor. The adapters set each posting's company to the board token, which
@@ -595,8 +675,6 @@ def resolve_employer(name, mail_titles, have=None, tier2=True):
     matched = [x for x in posts
                if jr and jr.title_match(x.get("title", ""), co)[0]
                and jr.classify_location(x.get("location") or "")[1]] if jr else []
-    if not mt:
-        return "unverified", p, t, posts, None
     if not matched:
         return "no-target-roles", p, t, posts, (mt, bt)
     return "verified", p, t, posts, (mt, bt)
@@ -660,6 +738,61 @@ def _journal(added):
     except OSError as e:
         print(f"  !! could not write {JOURNAL} ({e}) - the board(s) WERE "
               f"still added to targets.json", file=sys.stderr)
+
+
+def journal_rows(days):
+    """Journal lines newer than `days`, oldest first, across every generation.
+
+    `days=None` means every generation entire, which is what lets a caller
+    tell "nothing has ever been recorded" from "nothing in your window".
+
+    boards_added.log matches the `*.log` stanza in logrotate.conf, so it is
+    rotated weekly at 03:17 Sunday with copytruncate - the live file is
+    emptied and the week moves to boards_added.log-YYYY-MM-DD. A reader that
+    opens only the live file therefore goes blind to the entire previous week
+    every Sunday morning, which is the one morning it is most likely to have
+    something to say.
+
+    That is not hypothetical: on 2026-12-06 the rotation hid lever/numeris and
+    greenhouse/opentable, both added by the inbox lane the day before, while
+    the "uncommitted board additions" warning below them still fired - so the
+    check reported an unexplained change to targets.json and had the
+    explanation sitting in a file it declined to open. logq._sources() already
+    solved exactly this for events.jsonl, and its docstring says why; this is
+    the same walk, and it lives here because discover.py owns the journal.
+
+    Lines are deduplicated on their full text. copytruncate leaves a
+    microsecond window between the copy and the truncate in which a line can
+    land in both generations, and a board reported twice reads as the lane
+    having added it twice.
+    """
+    cut = (None if days is None
+           else datetime.now(timezone.utc) - timedelta(days=float(days)))
+    srcs = [JOURNAL] if os.path.exists(JOURNAL) else []
+    srcs += sorted(glob.glob(JOURNAL + "-*"))
+    rows, seen = [], set()
+    for path in srcs:
+        opener = gzip.open if path.endswith(".gz") else open
+        try:
+            fh = opener(path, "rt", errors="replace")
+        except OSError as e:
+            print(f"  !! cannot read {path} ({e})", file=sys.stderr)
+            continue
+        with fh:
+            for line in fh:
+                line = line.rstrip()
+                head, _, rest = line.partition(" ")
+                if not rest:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(head.replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if (cut is None or ts >= cut) and line not in seen:
+                    seen.add(line)
+                    rows.append((ts, line))
+    rows.sort(key=lambda r: r[0])
+    return [line for _, line in rows]
 
 
 def add_boards(targets_path, found):
@@ -800,7 +933,30 @@ def main():
                 if n:
                     print(f"  HIT {s:12} {t:22} {n} postings")
                     found.append((s, t))
+        # Only after the honest tokens come up empty, and never added on the
+        # strength of answering: a stripped token is a guess at a generic word.
+        # Printed with its titles because that is what makes it decidable in
+        # one glance - "DevOps III, FME Flow" on `safe` is Safe Software, while
+        # "Senior Marketer (Sample)" on `enterprise` is a Recruitee demo.
+        maybe = []
         if not found:
+            spairs = [(src, v) for name in a.company for v in shortened(name)
+                      for src in PROBES]
+            if spairs:
+                with cf.ThreadPoolExecutor(8) as ex:
+                    for (s, t), n in zip(spairs, ex.map(scan, spairs)):
+                        if n:
+                            maybe.append((s, t, n))
+            for s, t, n in maybe:
+                print(f"  MAYBE {s:10} {t:22} {n} postings "
+                      f"(name shortened - NOT added, confirm it is the right "
+                      f"company)")
+                for title in [j.get("title", "")
+                              for j in (board_postings(s, t) or [])][:6]:
+                    print(f"           - {title[:66]}")
+                print(f"           confirm: discover.py --url <careers page>, "
+                      f"or add {s}/{t} by hand")
+        if not found and not maybe:
             print("  No hits. The company is probably on Workday/iCIMS/Taleo/Phenom -\n"
                   "  run: discover.py --url <their careers page>")
         if a.add and found and tg is not None:

@@ -7,7 +7,7 @@ adapters/__init__.py for the contract every module here implements.
 import threading
 import time
 
-from fetchcore import days_ago, job, req, strip_html
+from fetchcore import BoardGone, days_ago, job, req, strip_html
 
 
 # The board-level type (JobPostingBriefsWithIdsAndTeamId) exposes NO date field
@@ -76,7 +76,22 @@ def fetch_ashby(tok):
              {"operationName": "ApiJobBoardWithTeams",
               "variables": {"organizationHostedJobsPageName": tok},
               "query": ASHBY_LIST})
-    jb = (d.get("data") or {}).get("jobBoard") or {}
+    # `data: null` means the QUERY failed, which is a different fault from a
+    # missing board and must not be reported as one. The comment above records
+    # what that costs when it is swallowed: asking for a field the board-level
+    # type does not expose errored every query and zeroed every Ashby board
+    # while reporting success. Raise instead, so the next such mistake is loud.
+    data = d.get("data")
+    if data is None:
+        raise RuntimeError(f"ashby/{tok}: GraphQL returned no data: "
+                           f"{str(d.get('errors'))[:200]}")
+    # `jobBoard: null` means Ashby has no board under this name. An existing
+    # board with nothing open is `jobBoard: {jobPostings: []}` instead, and the
+    # two used to collapse into the same empty list here - see BoardGone in
+    # fetchcore for what that hid and for how long.
+    jb = data.get("jobBoard")
+    if jb is None:
+        raise BoardGone(f"ashby/{tok}: jobBoard is null - no such board")
     out = []
     for j in jb.get("jobPostings", []):
         locs = [j.get("locationName") or ""] + [

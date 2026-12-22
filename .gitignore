@@ -128,6 +128,8 @@ radar/events.jsonl-*
 radar/.logrotate.state
 radar/*.log-*
 radar/.watchdog_state
+# Time of the last heartbeat ntfy accepted. Rewritten every 15 minutes.
+radar/.heartbeat
 
 # flock lockfiles, one per lane, created by cronwrap.sh. Empty, machine-local.
 radar/.lane-*.lock
@@ -135,3 +137,10 @@ radar/.lane-*.lock
 # failure tails - same class as the logs, and not something to publish.
 radar/.pending_pushes.jsonl
 radar/.pending_pushes.jsonl.tmp
+
+# What the hosts have told the radar: waits a host asked for after an HTTP
+# 429, and the response bodies kept so an unchanged board is not downloaded
+# again. Written by every sweep.
+radar/.backoff.json
+radar/.backoff.json.*.tmp
+radar/.httpcache/

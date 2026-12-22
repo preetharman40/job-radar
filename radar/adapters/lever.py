@@ -10,7 +10,7 @@ from fetchcore import days_ago, job, req, strip_html
 
 
 def fetch_lever(tok):
-    d = req(f"https://api.lever.co/v0/postings/{tok}?mode=json")
+    d = req(f"https://api.lever.co/v0/postings/{tok}?mode=json", cond=True)
     out = []
     for j in d if isinstance(d, list) else []:
         cat = j.get("categories") or {}

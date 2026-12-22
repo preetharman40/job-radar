@@ -2,13 +2,46 @@
   "_comment": "Every token probed live 2026-09-16 and returned >0 postings. Re-verify: python3 discover.py --verify",
   "_vendor_note": "devops_vendors = companies that SELL devops/cloud/infra tooling. Support/solutions/implementation engineer roles at these score as tier-1 targets, not as generic support jobs.",
   "_workday_rejected_note": "Workday tenants that send NO locationsText: Thomson Reuters (all 78 postings) and Accenture (all 156 Canadian ones). Every posting classified as location \"\" -> bucket OTHER -> keep=False, so both boards were polled for weeks and contributed nothing while reporting no error. Fixed 2026-10-28 in adapters/workday.py wd_location(), which joins the non-req-id bulletFields with the externalPath segment; neither source alone is sufficient and the comment there says why. CORRECTION to an earlier note: Accenture was rejected on the grounds that searchText 'devops' answers total 2000. That figure came from a hand probe that applied no facets. fetch_workday auto-detects the country facet (Accenture nests it as locationCountry under locationMainGroup) and WD_CANADA is already the right id, so the real Canadian board is 156 postings and 19 for 'devops'. It is added. Still rejected: roche/wd3/roche-ext (300 postings, 3 Canadian, none technical) and lever/controlup (10 postings, 0 Canadian).",
-  "_workday_note": "Workday tenant names are NOT derivable from the company name (Loblaw's tenant is 'myview'). Add one by pasting its careers URL into discover.py --url, which prints the tenant/cluster/site block. PAGING, fixed 2026-10-21: fetch_workday used to stop at offset 40 ('2 pages per query'), silently dropping every query with more than 40 Canadian hits - Manulife lost rows on 4 of 13 queries and RBC on 6 of 13, and recovering them took a full sweep from 149 matches to 154. It now pages to `total` (captured on page 1, since later pages report 0) and stops on a short page, on total, or at WD_MAX_PAGES=15. `limit` cannot be raised as a shortcut: Workday answers HTTP 400 above 20. Per-target override: add \"max_pages\": N to a target that genuinely needs deeper paging. Do NOT raise the global for CIBC - it truncates every sweep ON PURPOSE. CIBC's searchText works (devops -> 5 hits, a nonsense term -> 0) but 'linux' matches 489 of its 490 Canadian reqs because the word is in CIBC's posting boilerplate, so page one of that query is Mobile Mortgage Advisors; paging all 25 pages would cost ~130 requests a sweep to read retail banking roles that title_match rejects at tier 0. Truncations are listed in the run footer, and that CIBC line is expected output, not a fault. PWC, added 2026-10-21 with \"max_pages\": 2 ON PURPOSE. PwC exposes only a GLOBAL site (Global_Experienced_Careers, 3859 reqs) - seven Canada-scoped site names were tried and all 404, and the board offers only a `locations` facet taking location GUIDs, NOT a Country facet, so _wd_country_facet correctly returns None and WD_CANADA cannot be applied. Left at the global ceiling it would be the most expensive board here by far: 13 queries x up to 15 pages = ~195 requests a sweep, with four queries hitting the ceiling, to reach ~20 Canadian reqs out of 638 sampled. max_pages=2 bounds it to ~26 requests. That is sound rather than lossy because Workday ranks by relevance and recency and the role this was added for - Cloud Infrastructure Engineer, Senior Associate - was the FIRST result for 'devops' and posted that day, so a shallow read still catches fresh relevant postings. An explicit max_pages also suppresses the WD_TRUNCATED warning, deliberately: a deliberate shallow read is not accidental truncation, and four warnings every half hour would train you to ignore the register that caught CIBC.",
+  "_workday_note": "HOW A TENANT IS READ, changed 2026-11-24: ONE request with an EMPTY searchText, paged to the tenant's own `total`, instead of 13 keyword queries. Measured against the four tenants Cloudflare does not challenge, an empty query is a strict SUPERSET of all 13 terms - UBC 123 jobs vs 29, Desjardins 296 vs 107, HOOPP 27 vs 13, AIMCo 7 vs 7 - with ZERO jobs that a keyword found and the empty query missed. The keyword read was never a filter we wanted; it was a workaround for paging cost that silently dropped every req whose text missed all 13 terms, and it cost 650 requests a run before paging. The terms remain as a FALLBACK, used when (a) the board reports more rows than the page budget holds, which is how PwC's 3,859 global reqs and CIBC's ~505 are kept off the full read, or (b) the full read is refused with 403/429, which keeps the Cloudflare lottery - 13 terms are 13 independent chances where one is one. Any other error is raised, not retried 13 times, so board_health still sees a dead token as dead. Because the row cap IS the page budget, a full read either completes or declines; it can never silently truncate. Which path each tenant took is reported in the run footer. Workday tenant names are NOT derivable from the company name (Loblaw's tenant is 'myview'). Add one by pasting its careers URL into discover.py --url, which prints the tenant/cluster/site block. PAGING, fixed 2026-10-21: fetch_workday used to stop at offset 40 ('2 pages per query'), silently dropping every query with more than 40 Canadian hits - Manulife lost rows on 4 of 13 queries and RBC on 6 of 13, and recovering them took a full sweep from 149 matches to 154. It now pages to `total` (captured on page 1, since later pages report 0) and stops on a short page, on total, or at WD_MAX_PAGES=15. `limit` cannot be raised as a shortcut: Workday answers HTTP 400 above 20. Per-target override: add \"max_pages\": N to a target that genuinely needs deeper paging. Do NOT raise the global for CIBC - it truncates every sweep ON PURPOSE. CIBC's searchText works (devops -> 5 hits, a nonsense term -> 0) but 'linux' matches 489 of its 490 Canadian reqs because the word is in CIBC's posting boilerplate, so page one of that query is Mobile Mortgage Advisors; paging all 25 pages would cost ~130 requests a sweep to read retail banking roles that title_match rejects at tier 0. Truncations are listed in the run footer, and that CIBC line is expected output, not a fault. PWC, added 2026-10-21 with \"max_pages\": 2 ON PURPOSE. PwC exposes only a GLOBAL site (Global_Experienced_Careers, 3859 reqs) - seven Canada-scoped site names were tried and all 404, and the board offers only a `locations` facet taking location GUIDs, NOT a Country facet, so _wd_country_facet correctly returns None and WD_CANADA cannot be applied. Left at the global ceiling it would be the most expensive board here by far: 13 queries x up to 15 pages = ~195 requests a sweep, with four queries hitting the ceiling, to reach ~20 Canadian reqs out of 638 sampled. max_pages=2 bounds it to ~26 requests. That is sound rather than lossy because Workday ranks by relevance and recency and the role this was added for - Cloud Infrastructure Engineer, Senior Associate - was the FIRST result for 'devops' and posted that day, so a shallow read still catches fresh relevant postings. An explicit max_pages also suppresses the WD_TRUNCATED warning, deliberately: a deliberate shallow read is not accidental truncation, and four warnings every half hour would train you to ignore the register that caught CIBC.",
   "_phenom_note": "Phenom sites ship jobs inline in phApp.ddo. Some are only a skin over Workday - check a job's applyUrl; if it points at myworkdayjobs.com, poll the Workday tenant instead (structured locations + full descriptions). RBC and BMO are both Workday.",
   "_sf_note": "SuccessFactors RMK has two themes: a table layout (<tr class=\"data-row\">) and a tile layout (<li class=\"job-tile\">, location only in the URL slug). Anchor attribute order differs between them. A THIRD path exists and is often better: RMK also publishes a Google-Jobs RSS feed of the whole board with descriptions inline, enabled per target with \"feed\": true - see _deloitte_note, which is also the tenant whose search page renders nothing at all. Multi-word q= gets OR'd into noise - single tokens only; adding sortColumn makes it ignore q= entirely. Use default_location for tiles whose slug has no province code.",
   "_oracle_note": "Oracle Recruiting Cloud. Careers URL looks like https://<host>/hcmUI/CandidateExperience/en/sites/<SITE>/jobs and the site number (usually CX_1) is in that page's markup. Proper JSON REST API with real PostedDate - one of the better platforms to be on. WARNING added 2026-10-21 with Fortinet: siteNumber is NOT validated by this API. Fortinet's board returns the same 50 postings for siteNumber=CX_2001, CX_1, CX_2, CX_999999 and even NOT_A_SITE, so a wrong site number looks like a working board - silent-success, same class as SmartRecruiters' totalFound:0 and the Recruitee demo accounts. Confirm a new Oracle board by its organizationsFacet (Fortinet's reads 'Fortinet Inc.' / 'Fortinet Technologies Canada ULC'), not by the token answering. Also note fetch_oracle hardcodes limit=50 while Fortinet has 1031 requisitions: the 10 ORC_QUERIES keep coverage adequate (~14 new postings/day vs a 50 cap), but a board whose best_count sits at exactly 50 is probably truncated, not complete - oracle/University of Alberta reads 50 for that reason.",
   "_jobvite_note": "Jobvite: server-rendered HTML at {base}/search?q=<token>. No JSON API and no date in the list - each job page carries schema.org datePosted, so dates come from the hydrate pass. Locations wrap across lines and need whitespace normalising.",
   "_workable_note": "Workable: GET apply.workable.com/api/v1/widget/accounts/{account}?details=true - public, no auth, ships full descriptions and a real published_on date, so no hydrate needed. The account name is the path segment on workable.com/{account}/, usually visible in the embed on the company's own careers page.",
   "_html_note": "Last-resort generic scraper for careers sites that render jobs server-side but run no recognisable ATS. Config-driven: url + link_re + default_location. Fragile by nature - a site redesign breaks it, which is what discover.py --verify is for.",
+  "_paused": {
+    "_note": "platform -> ISO-8601 UTC instant to resume at. Skipped until then, polled normally after, no action needed to resume. Nothing is paused right now. Workday was paused 2026-11-18 to 11-20 and the refusals returned on the first run after it expired, 10,856 of them, which is how we learned this is not a throttle waiting out a bucket - see _cadence below. A malformed entry here POLLS and complains; it never silently blinds a platform. See paused_sources in job_radar.py.",
+    "_example": "\"workday\": \"2026-11-20T13:30:00Z\""
+  },
+  "_accepted": {
+    "_note": "platform -> {until, why, ceiling_per_run, ceiling_per_day}. We keep polling and the boards keep refusing; we agree not to be paged about it UNTIL the expiry, and only while the refusals stay inside the measured ceilings. Anything missing, malformed or expired means NOT accepted, i.e. the alert fires. This is the one suppression whose failure mode is silence, so it is the most constrained: see accepted_refusals in job_radar.py.",
+    "workday": {
+      "until": "2027-01-11T13:00:00Z",
+      "why": "Cloudflare serves a bot challenge (cf-mitigated: challenge) with status 429 on 41 of 50 tenants. Proven not to be a throttle: a single isolated request with no concurrency is challenged, and 3 sequential attempts against RBC were challenged 3 times while Alberta Energy Regulator answered 200 three times. Nothing on this side clears it and passing it would mean forging a browser. Footprint already cut 69% by _cadence and 3x by not retrying 4xx. Decision 2026-11-21: live with the reduced coverage - 79% of Workday's 219 digest jobs come from these wd3 tenants (TD 38, RBC 26, BMO 22), so dropping them would cost the most productive employers in the radar. Ceilings count ERROR LINES, not requests. Both counters read the digest text rather than the wire - cronwrap.sh and ratecheck.py regex `HTTP Error 429` out of a lane log - and the sweep appends exactly one error line per task, however many requests that task made behind it. A fully dark run is therefore one line per task: 57 tenants x 1 task each = 57, and 4 cadence hours x 2 daily-lane runs an hour (:07 and :37) = 8 polls, so 456 in a fully dark day. Was 50/400 at 50 tenants until 2026-12-02, when seven more were resolved from their employers' own careers pages - which is the check working as designed: selftest derives both ends from the board list, so adding a tenant fails the suite until the ceiling is moved with it rather than silently outgrowing it. These numbers have been wrong in both directions. 2026-11-22: 500 and 5,000, sized from the worst observed day (467) - the lucky case, because the challenge is per request, so the real worst case at the then-current 13 tasks per tenant was 650 and a dark day would have breached the envelope and fired exactly the alert this entry exists to suppress. 2026-11-24: raised to 700 and 5,600 as 50 tenants x 14 REQUESTS - but no counter has ever counted requests, and the same day's read change collapsed 13 tasks per tenant to 1, so the counter's own maximum fell to 50 per run while the ceiling stood at 700. An unreachable ceiling is worse than a low one: nothing can breach it, so the config reads as bounded while the alert is dead - the exact silence this entry is most constrained against. Measured 2026-11-24 19:07 CST under the new read: 28 lines for 28 fully dark tenants, behind roughly 392 actually-refused requests, which is why the line count must not be read as a request count or as an improvement on the 456 of 2026-11-22. Both ends are now derived in selftest from adapters.expand over this file's own board list, and the check is a WINDOW - at least the worst case, under twice it - so a ceiling can fall behind neither the board list nor the task fan-out, in either direction. A breach now means something genuinely new: more tenants, or the keyword fan-out coming back. RENEWED 2026-11-28 for 30 days, to 12-28 (a Monday 07:00 CST, so the alert lands on a weekday with board_health's 06:50 run beside it, not on a Saturday). Renewed on four days of data under the full-board read rather than on the condition being old: 208 lines on 11-25, 246 on 11-26, 220 on 11-27, worst runs 33, 38 and 34 against a ceiling of 50, with about 12 of 50 tenants read in full each run. Flat, inside the bounds, and unchanged since 11-21. 30 days is the longest selftest permits (MAX_ACCEPT_DAYS) and the right length now that the ceilings are derived rather than typed: the DATE is no longer what makes this safe, the ceilings are, and a 3-day review date only reproduces the conversation that set it. What a breach would now mean: more tenants, the keyword fan-out coming back, or the challenge spreading past the 38 tenants it currently holds. Review when this expires. 2026-12-02, batch 2 of the fingerprint pass: Fidelity Canada added, so 57/456 -> 58/464. The arithmetic is the same every time - one refusal LINE per tenant per run, 2 runs an hour, 4 paced hours - and it is re-derived by selftest from targets.json rather than trusted from here, which is what caught the 50 left behind by batch 1. 2026-12-03, batch 4: CrowdStrike added, 58/464 -> 59/472. RENEWED 2026-12-14 to 2027-01-11 (Monday 07:00 CST, same reasoning as the last one - the alert should land on a weekday beside board_health's 06:50 run). 28 days rather than 30 because that is the last Monday inside selftest's MAX_ACCEPT_DAYS cap, which it measures from NOW and not from the old expiry. FIRST RENEWAL DECIDED ON THE WHOLE WINDOW rather than a slice of it: until the rotated-generation fix landed on 2026-12-06, ratecheck read only the live lane logs, so every previous renewal saw just the days that had survived the Sunday 03:17 copytruncate - the 2026-11-28 renewal says so itself, 'renewed on four days of data'. All 20 days of the current-read era can now be measured at once. MEASURED over those 20 days (2026-11-25 to 2026-12-14, the full-board read throughout): worst DAY total 305 against the 472 ceiling (65%), on 2026-12-02; worst RUN 45 against the 59 ceiling (76%), on 2026-12-03; median day 200. Neither ceiling has been approached, let alone breached, and the trend over the last ten days is flat to falling (189, 235, 139, 148, 167, 192). The fast lane has logged ZERO 429s every day since 2026-11-18. All 3,519 refusals in the era are cf-mitigated bot challenges - 100%, not a majority - so this is still exactly the condition the entry describes and no throttle is hiding inside it. Zero non-workday boards refused anything in the window, so the suppression is not covering for a second platform. THE CONDITION DID CHANGE IN ONE WAY, and it is the way this entry named in advance: the challenge now holds 50 distinct tenants, up from the 38 recorded at the 11-28 renewal. That is the 'challenge spreading' case listed above as something a breach would mean - and it did not breach, because the ceilings are derived from ALL 59 tenants going dark rather than from however many were observed dark at the time. This is the derived-ceiling design paying for itself: had the ceilings still been sized from observation, as they were on 2026-11-22, 50 dark tenants would have blown through a 38-based envelope and fired precisely the alert this entry exists to suppress. Ceilings re-derived at renewal and UNCHANGED at 59/472 - 59 tenants, one task each, two runs an hour, four paced hours - because the boards added since 12-03 were bamboohr and inbox-lane tokens, none of them Workday. Review when this expires; a breach before then would mean more tenants, the keyword fan-out returning, or the challenge reaching a board on another platform.",
+      "ceiling_per_run": 59,
+      "ceiling_per_day": 649,
+      "_ceiling_per_day_2026_12_19": "Was 472 (59 tenants x 8 polls). retry_hours in _cadence adds one attempt per board in each of 3 more hours, for boards not read in full only, so a fully refused day is now 59 x (8 + 3) = 649 lines. selftest derives it the same way."
+    }
+  },
+  "_cadence": {
+    "_note": "platform -> {\"hours\": [local hours]}. The platform is polled only on runs that fall in those hours and skipped on every other run, which the sweep footer says out loud. A malformed entry polls every run and complains. Hour granularity: a lane that runs twice in an hour polls twice. See paced_sources in job_radar.py.",
+    "workday": {
+      "hours": [
+        7,
+        11,
+        15,
+        19
+      ],
+      "retry_hours": [
+        9,
+        13,
+        17
+      ],
+      "_retry_note": "In these hours the platform is still skipped, except for boards whose last attempt was not a full read: those get ONE more try per hour (reads.py keeps the record in seen.sqlite3 -> board_reads). Added 2026-12-19: the challenge comes in waves, so a board refused at both runs of a slot hour waited four hours for the next, and seven boards had gone 36 hours or more without a read. Midway between slots because two attempts 30 minutes apart fail together (39 and 40 refused, then 0 and 1). Boards that were read in full are not asked again. A malformed list means NO retries and a complaint in the sweep footer.",
+      "_why": "50 enterprise tenants x 13 search terms = 650 queries per run (the read as it was until 2026-11-24; it is now ONE full-board read per tenant, falling back to the 13 terms only when that read is refused or the board does not fit the page budget), and the daily lane runs 26 times a day: 16,900 queries a day at RBC, TD, BMO, CIBC, Manulife and 45 others for one person's job search. Disproportionate however they answer it, and most of it buys nothing - an enterprise req lives for weeks, so asking every 30 minutes finds the same posting 26 times. At :07 and :37 these four hours are 8 polls a day, 5,200 queries, a 69% cut. Separately, Cloudflare serves a bot challenge (cf-mitigated: challenge, delivered as HTTP 429) on most of these tenants and no cadence fixes that - this is about our footprint, not about getting through.",
+      "_stop_once_read_rejected": "Tried 2026-12-16 and dropped: leaving a tenant alone for 10h once it had answered. In a simulation on 110 runs it cut refusals from 159 to 89 a day, but a challenged tenant counts as answered when ANY of its 13 terms gets through. Sampled on 8 tenants the same day: 1 full read, 1 board too big for one, and 34 of 91 terms answered (RBC 2 of 13, TD 2, BMO 7). At about 40% a term, the 8 polls a day are what make coverage close to complete (0.6^8 = 2% chance a term goes a whole day unanswered), so stopping after the first answer would lose postings."
+    }
+  },
   "greenhouse": [
     "10alabs",
     "1800gotjunk",
@@ -46,7 +79,6 @@
     "brex",
     "bugcrowd",
     "buildkite",
-    "buildops",
     "calm",
     "canonical",
     "capco",
@@ -61,7 +93,6 @@
     "coconutsoftware",
     "cognite",
     "coherentsolutions",
-    "comet",
     "commvault",
     "conga",
     "contactmonkey",
@@ -69,7 +100,6 @@
     "cornerstone",
     "coursera",
     "cresta",
-    "cribl",
     "curaleaf",
     "customerio",
     "d2l",
@@ -127,21 +157,17 @@
     "jfrog",
     "kaseya",
     "keepersecurity",
-    "kentik",
-    "kevgroup",
     "koboldmetals",
     "korea",
     "lastpass",
     "later",
     "launchdarkly",
-    "layerzerolabs",
     "liveperson",
     "ltse",
     "matik",
     "mcafee",
     "mejuri",
     "mercury",
-    "mindbody",
     "mixpanel",
     "moneymart",
     "mongodb",
@@ -163,6 +189,7 @@
     "omadahealth",
     "onespan",
     "onetrust",
+    "opentable",
     "orcasecurity",
     "orchard",
     "pagerduty",
@@ -175,10 +202,12 @@
     "public",
     "purestorage",
     "qualtrics",
+    "remotetcx",
     "revel",
     "rise8",
     "ritual",
     "robinhood",
+    "samsara",
     "shakepay",
     "sidlee",
     "smartbear",
@@ -190,17 +219,16 @@
     "starburst",
     "stay22",
     "stripe",
+    "strivecapitalcorporation",
     "sumologic",
     "super",
     "synack",
     "tailscale",
     "tanium",
-    "technology",
     "tenstorrent",
     "toast",
     "trolley",
     "trufflesecurity",
-    "tucows",
     "tulip",
     "twilio",
     "ultimate",
@@ -212,6 +240,8 @@
     "wizinc",
     "workleap",
     "yugabyte",
+    "zafinlabsamericasinc",
+    "zoominfo",
     "zscaler",
     "zuora"
   ],
@@ -220,6 +250,7 @@
     "actian",
     "agiloft",
     "anchorage",
+    "baselane",
     "bazaarvoice",
     "blackbirdinteractive",
     "bluecatnetworks",
@@ -238,8 +269,8 @@
     "fiscalnote",
     "floqast",
     "fly",
+    "getmaple",
     "grand",
-    "harmony",
     "horizon",
     "jobvite",
     "jumpcloud",
@@ -249,10 +280,12 @@
     "linkedin",
     "lucidworks",
     "magnetforensics",
+    "matchgroup",
     "metabase",
     "modeln",
     "neon",
     "nimbus",
+    "numeris",
     "objective",
     "palantir",
     "perforce",
@@ -268,7 +301,6 @@
     "snaplogic",
     "sonarsource",
     "sonatype",
-    "sophos",
     "super",
     "sysdig",
     "telesat",
@@ -280,12 +312,14 @@
     "wattpad",
     "waveapps",
     "weloglobal",
+    "xsolla",
     "yuno"
   ],
   "ashby": [
     "1password",
     "airbyte",
     "apollo-graphql",
+    "ashby",
     "astronomer",
     "atomic",
     "automat",
@@ -294,6 +328,7 @@
     "bayesianhealth",
     "benevity",
     "blockstream",
+    "buildops",
     "camunda",
     "cerebras",
     "charthop",
@@ -306,6 +341,7 @@
     "clubhouse",
     "coder",
     "cohere",
+    "cribl",
     "delinea",
     "depot",
     "docker",
@@ -331,26 +367,33 @@
     "inngest",
     "jane",
     "jobber",
+    "kev-group",
+    "keycard-labs",
     "kira",
     "klue",
     "kodex",
     "koho",
     "kong",
+    "layerzerolabs",
     "light",
     "lightspeed",
     "lightspeedhq",
     "linear",
     "maintainx",
-    "maple",
     "materialize",
     "materialsecurity",
     "matter-labs",
     "maven",
     "melotech",
+    "mindbody",
     "minerva",
     "mux",
     "mystenlabs",
     "nansen",
+    "nubank",
+    "nylas",
+    "openloophealth",
+    "opslevel",
     "orchard",
     "palmstreet",
     "people-culture-talent",
@@ -361,15 +404,18 @@
     "quanta",
     "quora",
     "rasa",
+    "redis",
     "reflow",
     "render",
     "resend",
-    "sanctuary",
+    "safe",
     "sardine",
     "sentilink",
     "sentry",
     "slant",
     "solace",
+    "sophos",
+    "sovra",
     "supabase",
     "sweatpals",
     "synthetic",
@@ -378,6 +424,7 @@
     "thinkific",
     "trulioo",
     "turquoise-health",
+    "upgrade",
     "vantage",
     "vesta",
     "voldex",
@@ -420,6 +467,60 @@
     "swtch-energy"
   ],
   "workday": [
+    {
+      "name": "CrowdStrike",
+      "tenant": "crowdstrike",
+      "cluster": "wd5",
+      "site": "crowdstrikecareers"
+    },
+    {
+      "name": "Fidelity Canada",
+      "tenant": "fil",
+      "cluster": "wd3",
+      "site": "fidelitycanada"
+    },
+    {
+      "name": "AltaGas",
+      "tenant": "wgl",
+      "cluster": "wd5",
+      "site": "AltaGas"
+    },
+    {
+      "name": "BCAA",
+      "tenant": "bcaa",
+      "cluster": "wd3",
+      "site": "bcaacareers"
+    },
+    {
+      "name": "Cineplex",
+      "tenant": "cineplex",
+      "cluster": "wd3",
+      "site": "Cineplex"
+    },
+    {
+      "name": "Merative",
+      "tenant": "merative",
+      "cluster": "wd12",
+      "site": "External_Career_Site"
+    },
+    {
+      "name": "OLG",
+      "tenant": "olg",
+      "cluster": "wd3",
+      "site": "Careers"
+    },
+    {
+      "name": "Plusgrade",
+      "tenant": "plusgrade",
+      "cluster": "wd10",
+      "site": "Plusgrade_External_Site"
+    },
+    {
+      "name": "Simpro Software",
+      "tenant": "simpro",
+      "cluster": "wd3",
+      "site": "Simpro_External_Careers"
+    },
     {
       "name": "RBC",
       "tenant": "rbc",
@@ -741,6 +842,12 @@
       "tenant": "statestreet",
       "cluster": "wd1",
       "site": "Global"
+    },
+    {
+      "name": "Jonas Software Canada",
+      "tenant": "talentmanagementsolution",
+      "cluster": "wd3",
+      "site": "JonasSoftwareCanada"
     }
   ],
   "phenom": [
@@ -844,6 +951,14 @@
     {
       "name": "Alstom",
       "base": "https://jobsearch.alstom.com"
+    },
+    {
+      "name": "City of Mississauga",
+      "base": "https://jobs.mississauga.ca"
+    },
+    {
+      "name": "CAA Club Group",
+      "base": "https://jobs.caaclubgroup.ca"
     }
   ],
   "oracle": [
@@ -864,6 +979,12 @@
       "host": "edel.fa.us2.oraclecloud.com",
       "site": "CX_2001",
       "site_number": "CX_2001"
+    },
+    {
+      "name": "Infoblox",
+      "host": "efpv.fa.us6.oraclecloud.com",
+      "site": "CX_1",
+      "site_number": "CX_1"
     }
   ],
   "jobvite": [
@@ -882,6 +1003,14 @@
     {
       "name": "commonsku",
       "base": "https://commonsku.na.teamtailor.com"
+    },
+    {
+      "name": "Transit",
+      "base": "https://transit.na.teamtailor.com"
+    },
+    {
+      "name": "Gameloft",
+      "base": "https://gameloft.teamtailor.com"
     }
   ],
   "ultipro": [
@@ -894,17 +1023,17 @@
       "board": "https://recruiting.ultipro.ca/PAY5000PAYCC/JobBoard/577632a2-3244-45f9-8cc3-e1457962ea52"
     }
   ],
-  "jobbank": [
-    {
-      "name": "Job Bank"
-    }
-  ],
   "html": [
     {
       "name": "City of Calgary",
       "url": "https://www.calgary.ca/careers.html",
       "link_re": "recruiting\\.calgary\\.ca",
-      "default_location": "Calgary, AB"
+      "default_location": "Calgary, AB",
+      "description": {
+        "start": "id=HRS_SCH_PSTDSC_DESCRLONG\\$\\d+\\s*>",
+        "end": "<div[^>]*id='win0div\\$ICField",
+        "cookies": true
+      }
     }
   ],
   "devops_vendors": [
@@ -1011,6 +1140,7 @@
     "Artelia",
     "Ayming",
     "BEUMERGroup1",
+    "BantrelCo",
     "CDPROJEKTRED",
     "CRB",
     "CaliforniaClosets",
@@ -1031,12 +1161,12 @@
     "Eurofins",
     "Evolution",
     "GDMSI",
-    "Gameloft",
     "GenerixGroup",
     "GrantekSystemsIntegration",
     "HMGroup",
     "HitachiSolutions",
     "IFS1",
+    "Intelerad",
     "InternationalDairyQueen",
     "JobMobz1",
     "JobsForHumanity",
@@ -1044,6 +1174,7 @@
     "Konecranes",
     "KrgTechnologyInc",
     "LGCGroup",
+    "LGIHealthcareSolutionsSanteInc",
     "LinkedIn3",
     "LouisDreyfusCompany",
     "MUFGInvestorServices",
@@ -1082,7 +1213,7 @@
     "TurnerTownsend",
     "Ubisoft2",
     "UmdaschGroup",
-    "VeoliaEnvironnementSA",
+    "Veolia",
     "VusionGroupSA",
     "prosidianconsulting"
   ],
@@ -1090,7 +1221,6 @@
     {
       "name": "Alberta Health Services",
       "base": "https://careers.albertahealthservices.ca",
-      "search_id": "146469417",
       "queries": [
         [
           "category",
@@ -1119,17 +1249,12 @@
       ]
     }
   ],
-  "_wpjobs_note": "Staffing agencies and any careers site running a WordPress job plugin. `type` is the post type's REST base - read {base}/wp-json/wp/v2/types to find it, do not guess the post type name. See fetch_wpjobs in job_radar.py.",
+  "_wpjobs_note": "Staffing agencies and any careers site running a WordPress job plugin. `type` is the post type's REST base - read {base}/wp-json/wp/v2/types to find it, do not guess the post type name. See fetch_wpjobs in job_radar.py. Raise Recruiting (https://raise.jobs, type matador-job-listings) removed 2026-12-16: HTTP 403 for 28 consecutive health checks, and not only on the API - the home page and robots.txt refuse this client too, so the site is declining automated readers and that is respected, not worked around. It had produced 19 postings, the last on 2026-11-27. Its own email alerts sent to the inbox lane are the way to keep it.",
   "wpjobs": [
     {
       "name": "David Aplin Group",
       "base": "https://www.aplin.com",
       "type": "job-listings"
-    },
-    {
-      "name": "Raise Recruiting",
-      "base": "https://raise.jobs",
-      "type": "matador-job-listings"
     }
   ],
   "_amazon_note": "In-house ATS, not a third-party product, so harvest.py and discover.py --company can never find it. One entry covers a whole country: `country` is an ISO 3166 alpha-3 facet (CAN) and Amazon Canada is ~425 reqs in 5 requests, descriptions inline. Added after a Toronto DevOps Engineer req scoring 22 was missed entirely. See fetch_amazon in job_radar.py.",
@@ -1139,6 +1264,13 @@
       "country": "CAN"
     }
   ],
+  "bamboohr": [
+    "opalrt",
+    "bgcengineering",
+    "euna",
+    "paybyphone"
+  ],
+  "_careers_fingerprint_note": "2026-12-02. 305 employers sat in employer_board as `dead` - named in job-alert mail, no board findable from the NAME. A name probe cannot reach a tenant-based ATS, so the only way in is the employer's own careers page. Triage first: 14 of the 305 are already polled and the cache row is merely stale, and 85 are staffing agencies or system integrators (Robert Half, Hays, Randstad, Actalent, TCS, Infosys, Cognizant, Capgemini, CGI...) which post clients' roles, mostly US/India, and whose own boards are for recruiters - dropped deliberately, do not re-add them. That leaves 206 real employers; 48 were fingerprinted in this pass by guessing the domain and trying /careers, /en/careers, /jobs, /about/careers. 32 answered, but 17 of those matched only `sitemap-fallback`, which means robots.txt listed a sitemap and NOT that an ATS was found - ARC Resources, Cenovus, CMG, DIRTT, Nureva, Clio, Leap Tools, Tecsys, Sherweb, Tangerine, Keyfactor, Objectway, TitanFile all land there and need their XHR read by hand (manual_check.md). ADDED, 10 boards: workday AltaGas (wgl/wd5), BCAA (bcaa/wd3), Cineplex (cineplex/wd3), Merative (merative/wd12), OLG (olg/wd3), Plusgrade (plusgrade/wd10), Simpro (simpro/wd3), all seven read off the careers page itself so the URL shape is authoritative; smartrecruiters Intelerad (21 postings) and BantrelCo (13 - note the token is BantrelCo, bare `Bantrel` returns 0); greenhouse zafinlabsamericasinc (25 - the token is nothing like the company name and came out of the page HTML). First sweep of the ten returned Cloud Operations Engineer II at Zafin scoring 61 and Site Reliability Specialist II at Intelerad scoring 51. NOT ADDED and why, so nobody re-walks this: SECURE is iCIMS (robots.txt Disallow: /, same basis as the Porter and Kinaxis exclusions); WestJet is Dayforce and Kongsberg Geospatial is ADP WorkforceNow, neither of which has an adapter - WestJet makes Dayforce the second employer waiting on one, after Questrade; CNRL is Oracle ORC but needs the fa host and siteNumber, and an unvalidated siteNumber is a known silent-success trap; PayByPhone embeds Greenhouse with the token absent from the page (gh_jid only) and also carries bamboohr/paybyphone, for which there is no adapter; Trackunit is Teamtailor but the region segment is not in the page and both trackunit.teamtailor.com and trackunit.na.teamtailor.com return 0 - per _teamtailor_note the base must be copied from a real posting URL. 16 of the 48 showed no ATS signature on any path: Certarus, Trans Mountain, Saturn Oil, Nutrien, Ambyint, Pandell, Helcim, Amii, Graham, Index Exchange, Xanadu, Survalent, Lone Wolf, Dye & Durham, MDA Space, Enverus, GuestTek - either a custom careers page or a domain guess that missed. 158 real employers remain unfingerprinted. ---- BATCH 2, 2026-12-02. 69 more employers fingerprinted from the dead list, after dropping ~95 staffing agencies and body shops (Robert Half, Hays, Randstad Digital, Procom, Raise, Actalent, Aston Carter, Experis, TCS, Infosys, Cognizant, Capgemini, Luxoft, Virtusa, UST, NTT DATA, Iris, Tekgence, Tekshapers, Yochana, VySystems and the rest), the already-rejected (Kinaxis and Porter on iCIMS robots, Autodesk already a target) and single-site non-tech trade where no DevOps role can exist. FOUR added, every one read through its own adapter first: workday fil/wd3/fidelitycanada (Fidelity Canada, 24 postings, Toronto tech); smartrecruiters/LGIHealthcareSolutionsSanteInc (LGI Healthcare, 42 postings incl. Solutions Architect Cloud - the token is the full legal bilingual name); successfactors jobs.mississauga.ca (City of Mississauga, 10) and jobs.caaclubgroup.ca (CAA Club Group, 20) - both robots.txt checked first and both disallow only /applybutton/, /talentcommunity/, /services/ and similar, NOT the search endpoint, so unlike iCIMS these are allowed. REJECTED ON EVIDENCE, do not re-add: AgeCare (agecare/wd10/AgeCare_Careers_External reads fine, 764 postings, 763 in Canada and ZERO tech titles - a seniors-care operator, so it would scan 764 care-aide postings every sweep forever); Yelp (phenom www.yelp.careers reads fine, 64 postings, 0 with Canada in the location). HELD, resolved but not added: workday agf/wd3/AGF_Careers (AGF Investments) - the tenant is authoritative, read out of agf.com, but the adapter gets HTTP 429 cf-mitigated:challenge so it cannot be verified, and an unreadable tenant is a permanent refusal line that also inflates the ceiling it is measured against; add it when Workday's challenge lifts. Sleep Country Canada is smartrecruiters AND oracle-orc but its page carries only a job-widget id, and SleepCountry / SleepCountryCanada / DormezvousSleepCountry all return 0. Citi names workday, radancy and eightfold with no resolved tenant on any of them. PLATFORM GAPS now blocking confirmed employers: bamboohr has FOUR (bamboohr/opalrt = OPAL-RT, bamboohr/bgcengineering = BGC Engineering, Euna Solutions and PayByPhone, tokens not in page for the latter two) and its public endpoint is one GET; dayforce has THREE (WestJet, Questrade, WalterFedy); ADP WorkforceNow has TWO (Kongsberg Geospatial and Xplore, cid 81e28e3d-f0af-48e5-87d6-51554d87a085). Rejected on robots/ToS grounds as before: AMD and Dillon Consulting (iCIMS), CGI (Njoyn/Radware). 23 of the 69 matched only sitemap-fallback, which is NOT an ATS - NVIDIA, EA, Equinix, Varonis, Veeva, Priceline, Deel, Deltek, Serrala, DataVisor, Blue J, BigGeo, betstamp, Robots & Pencils, Fidus, Paymentus, Novi Labs, Peoples Group, Loblaw, IBM, Siemens, Alstom, McKesson, Kiewit. 16 showed no signature on any path: Synopsys, SimCorp, Aptiv, Rentsync, Lydia.ai, Techso, TD, Rogers, BMO Capital Markets, HSBC, CI Financial, Invico, CIRO, Pet Valu, TJX, OCS, Flair, Lifemark, Hexagon, Associated Engineering. Running total: 117 employers fingerprinted, 14 boards added, 110 real employers still unfingerprinted. Process note: both duplicates were avoidable - the same session had already cross-checked the dead list against targets.json and found 21 stale rows, and running that check over these six candidates first would have caught them before any verification request was spent. Cross-check candidates against targets.json BEFORE probing, not after. TWO of the six intended additions were NOT new - lever/waveapps (Wave HQ, 10 postings incl. Software Engineer DevOps) and workable/swtch-energy (SWTCH, 6 postings incl. DevOps Engineer Toronto) were both already in the list, and the duplicate-token test caught both before the commit. Worth recording because the already-polled guard in inbox.py could not have caught Wave HQ: it normalises to wavehq and strips to nothing, so it matches neither the token nor any variant of it, and the employer is re-probed nightly and reported dead while its board is polled every sweep. That is the same class as ashby/safe but NOT fixable the same way - 'waveapps' is not a shortening of 'Wave HQ', it is a different word, so no derivation from the name can reach it. The honest limit: when a board token shares no stem with the company name, only a human or an apply-URL from mail can connect them. ---- BATCH 3, 2026-12-03. 63 more employers, cross-checked against targets.json BEFORE probing this time. THREE added: teamtailor Transit (base https://transit.na.teamtailor.com - the REGION segment is .na and was copied from a real posting URL per _teamtailor_note, not assembled; 2 postings, both Montreal, and Infrastructure Developer scores tier 4 devops); ashby/keycard-labs (7 postings, 6 Canada-remote incl. Software Engineer Infrastructure - note the token is keycard-labs, ashby/keycard is jobBoard-null); ashby/openloophealth (70 postings, 4 matching incl. Staff Site Reliability Engineer DBRE AWS & Data listed US-Remote/Toronto, Director of Cloud Engineering and Observability Engineer; ashby/openloop is jobBoard-null). HELD, same rule as AGF: workday ellisdon/wd3/Ellis-Don is authoritative but Cloudflare-challenged, so it is not added while unreadable. REJECTED: OnX - its careers page carries ats.rippling.com/cbtsindia, which is CBTS India rather than OnX Canada and 404s through our adapter anyway. STILL BLOCKED: EXP is oracle-orc at elcn.fa.us2.oraclecloud.com but the siteNumber is not in the page; Samsung, Roche, Raytheon and Alithya name an ATS (workday, phenom, phenom, oracle-orc) with no token anywhere in the page. Dayforce is now FIVE employers - WestJet, Questrade, WalterFedy, Canderel (dayforce can63/canderel) and NDT Global - which makes it the biggest single unlock left. ComPsych is iCIMS, rejected on robots as before. 24 of 63 matched only sitemap-fallback and 24 showed no signature at all; the yield curve is clearly falling as the guessable names run out. SEPARATELY, a class worth fixing properly: five dead rows are employers whose board we ALREADY poll under a longer token - Irth -> workable/irth-solutions, SWTCH -> workable/swtch-energy, Rentsync -> rippling/rentsync_careers, LGI Healthcare Solutions -> smartrecruiters/LGIHealthcareSolutionsSanteInc, Zafin -> greenhouse/zafinlabsamericasinc. Rentsync was reported a batch-2 MISS while its board was being polled all along. The employer name is a PREFIX of the token, which is the opposite direction from the dangerous one the _names guard warns about (a short token claiming a longer company, 'BMO' for 'BMO Capital Markets'), but it is still not safe to auto-match - 'Red' would claim 'redis'. The right fix is to make the report SAY 'we already poll X, confirm or ignore' rather than widen the guard, keeping the suppression visible. Running total: 180 employers fingerprinted, 17 boards added, 47 real employers still unfingerprinted. ---- BATCH 4, 2026-12-03, the tail. Only 14 of the 135 remaining dead rows are real employers - the rest are ~110 staffing agencies and body shops, ~10 single-site non-tech trade, 4 that already have boards (Autodesk, BDO Canada, Broadridge, Auctria) and 3 already rejected (Kinaxis, Porter, TJX walked in batch 2 under a shorter name). ONE added: workday crowdstrike/wd5/crowdstrikecareers. It reads 19 postings - the keyword-fallback subset, not the full board - of which 2 are in Canada and both are sales. Added anyway, and the distinction from AgeCare is the point: AgeCare is a seniors-care operator whose 764 postings contain structurally zero tech roles, while CrowdStrike is a security software company whose board is overwhelmingly engineering (Engineer III Cloud, Sr. Engineer Automation) and which hires Canada-remote; the current snapshot is thin, not the employer. Ceilings 58/464 -> 59/472. GHD is oracle-orc with no siteNumber in the page, the same wall as EXP and CNRL. Everything else missed or matched only sitemap-fallback. THE PASS IS NOW DONE: 194 employers fingerprinted across four batches, 18 boards added. What is left in the dead table is staffing agencies, which should never be added, so the remaining count is not a backlog. The channel that still grows the board list is inbox.py, which found lever/baselane, greenhouse/zoominfo and ashby/redis in five days without any of this. ---- SUPERSEDED IN PART, 2026-12-14: the \"Dayforce is now FIVE employers ... the biggest single unlock left\" line above was acted on and Dayforce was REJECTED on robots.txt grounds - every host that serves its job data is Disallow: /. See _dayforce_note. Do not count those five as a pending unlock.",
   "_recruitee_note": "Emptied 2026-10-19 after probing all 14. Five were Recruitee DEMO accounts, not the companies they appear to name: accenture, ashley, education, google and ey all returned a posting literally titled 'Senior Marketer (Sample)', and coursera returned 'Job 1'. harvest.py's name-variant probing found them because {name}.recruitee.com answers HTTP 200 with sample data for common words - a silent-success false positive, same class as SmartRecruiters' totalFound: 0. The other nine (automation, change, enterprise, hybrid, phase, context, fastepp, legal, plus the vanity-domain accounts) were real but Dutch, German and Danish, with zero Canada postings. fast.json had already selected none of them. WARNING: discover.py --company and harvest.py both probe recruitee, so re-running either with --add will re-introduce these. Check any recruitee hit for 'Sample' in the titles before adding it.",
   "_confluent_note": "ashby/confluent removed 2026-10-20. The board is NOT dead and the token is NOT wrong: Ashby's GraphQL returns a jobBoard object with jobPostings: [] for 'confluent', while a bogus name returns jobBoard: null - so the board still exists and is deliberately empty. Confluent was acquired by IBM and rebuilt its careers site as careers.confluent.io, a div-based Next.js page that still uses Ashby posting UUIDs (e.g. /jobs/job/f60bba87-9470-4238-bf6f-dce1b4da8006 is a URL this radar once held as jobs.ashbyhq.com/confluent/f60bba87-...), but every posting is now unlisted on the public Ashby board, so no ATS adapter can enumerate them. Last Ashby posting seen 2026-10-12. It produced 0 rows in seen/tracked_live/dismissed across the radar's whole history, and its 17 current reqs are all Senior/Staff/Principal SWE and PM. To poll it you would need an html target for careers.confluent.io/jobs, but fetch_html's GEN_ROW is <tr>-only and that page is divs - it would return 0 silently. WARNING: discover.py --company will fingerprint confluent.io as Ashby and re-add this token; it will read as live-but-empty forever, same false-signal class as the recruitee demo boards.",
   "_integrate_note": "lever/integrate became rippling/integratecom-inc on 2026-10-20. Integrate migrated ATS: the old lever token now 404s on individual postings and returns [] for the board, while integrate.com/company/careers embeds ats.rippling.com/embed/integratecom-inc/jobs. The new token returns exactly 7 postings - the same count as lever/integrate's best_count of 7 - which is what confirms it is the same board and not a lookalike. All 7 are India or Remote (India); it has produced 0 matches in seen/tracked_live/dismissed, so this swap keeps the board honest rather than expecting matches from it.",
@@ -1147,6 +1279,8 @@
   "_ultipro_note": "UltiPro / UKG Recruiting, added 2026-10-21 with Haventree Bank (surfaced by a LinkedIn alert through inbox.py, then fingerprinted off their careers page). `board` is the FULL prefix including the company code and the board GUID and must be copied verbatim from the employer's careers page: the GUID is not derivable, and the host is recruiting.ultipro.CA or .COM depending on the tenant's UKG region. The API is a JSON POST to {board}/JobBoardView/LoadSearchResults with an opportunitySearch body; totalCount comes back on EVERY page (unlike Workday, which gives it only on page 1), so it is the authoritative stop. Paging advances by len(opportunities), not by the requested Top, so a tenant that ever capped Top server-side cannot make us step over unreturned rows. LOCATION TRAP: never build the location from LocalizedLocationId - it is a bare province code, and bare 'AB'/'ON' classify as OTHER and get DROPPED. Use the nested Address (City + State.Code + Country.NAME); Country.Code is the three-letter 'CAN', which is why the name is read instead. BriefDescription is only a 100-800 char teaser, so this adapter DOES need the hydrate pass - the detail page embeds the real posting in a JSON \"Description\" field (9,101 chars on Haventree's DevOps Engineer, taking its blob from 464 to 6,530 chars). UKG is common among mid-size Canadian employers, so this adapter is worth more than the one board it currently serves.",
   "_jobbank_note": "Job Bank (Government of Canada), added 2026-10-21 at your request. The only source here that is neither an ATS product nor an employer's own site, so there is no token - one entry covers the whole board, and \"queries\" can override JB_QUERIES per target. No JSON and no RSS: /jobsearch/rss and /sitemap.xml both 404, so the search results page is parsed; the markup is server-rendered and stable (one <article id='article-{id}'> per posting). robots.txt is 'User-agent: * / Crawl-delay: 5' - the only host in targets.json that asks for a delay, and it gets one: _jb_wait() enforces a 5s minimum gap shared by the list AND hydrate passes, which is also why this is one sequential task rather than one task per query. A sweep costs ~30s of wall clock for 6 queries, absorbed in parallel with the other boards. THREE TRAPS, all silent if missed: (1) jsessionid is in the PATH, not the query string, and rotates per visit - left in, every sweep sees a new URL for the same job and re-notifies forever; JB_SESS strips it. (2) dates are localised English month names ('October 06, 2026'), the Amazon trap exactly - %B is locale-dependent and cron has a minimal environment, so it would pass by hand and fail on every scheduled run; _amz_date is reused. (3) the location cell carries a screen-reader label so strip_html yields 'Location Toronto (ON)' - the leading word must come off or the string stops classifying. EXPECTATIONS: measured 2026-10-21, 'devops' returns 5 results Canada-wide (the page's own results-summary confirms that is the whole set), 'site reliability engineer' and 'cloud infrastructure' return 0, and 50 postings across 6 queries yielded 4 Alberta rows. Job Bank is overwhelmingly trades and service work - a location-only query returns cooks and diesel mechanics - and it AGGREGATES from indeed.com and others, so expect duplicates of postings the ATS lanes already have under a different URL; cross-source matching is by title+company, not URL. Also note locationstring is IGNORED on a GET: the real search is a stateful JSF POST, so filtering has to happen in classify_location, not in the request. QUERY SET: 'systems administrator' was tried and REMOVED on the same day. It produced 14 of 17 Infra-adjacent matches as 'network system administrator' / 'information technology (it) system administrator' at scores 11-13 - four of them one employer posting the same role four times - and one crossed the tracking threshold at 15. Job Bank's titles are NOC-derived, so that phrase maps onto help-desk and desktop work, which is explicitly not wanted in the tracker. Do not re-add it. ALBERTA, measured honestly: the adapter DOES surface Alberta rows (a network system administrator in Edmonton, user support technicians in Calgary and Sherwood Park) but NONE of them survive scoring - they are support-tier titles below the threshold. Job Bank's scored output is Ontario, Quebec and BC. Treat its Alberta coverage as zero for planning purposes.",
   "_deloitte_note": "Deloitte Canada, added 2026-10-27, and the first target to use the successfactors FEED mode rather than the search page. Its /search/ runs RMK's newer 'SearchResultsUnify' theme, which renders NO results server-side - SF_ROW and SF_TILE both find zero rows on a page that looks perfectly normal in a browser - and fetches them by XHR from /services/recruiting/v1/jobs, which careers.deloitte.ca/robots.txt DISALLOWS (Disallow: /services/). So the scrape path cannot work and the allowed path is RMK's Google-Jobs RSS feed, which turns out to be the best shape on this platform: ONE request returns the WHOLE board (609 postings) with the full description inline, so this target needs no query fan-out (expand returns one task) and no hydrate pass. All 609 are Canadian - 379 Toronto, 125 Montreal, 27 Calgary, 23 Vancouver, 20 Ottawa, 4 Edmonton - and the first read produced 7 APPLY TODAY rows, including Senior DevOps Engineer - Healix at 61 and Data Platform DevOps Engineer at 58. FOUR TRAPS, all silent if missed: (1) the feed path is a catch-all on the EXTENSION, not an endpoint - /sitemap.xml, /jobs.xml, /feed.xml and /totally-bogus-path-xyz.xml all return byte-identical bodies - so a 200 proves nothing about the path being right, the same silent-success class as Oracle's unvalidated siteNumber; confirm a new feed by its <item> count and g:employer, not by the status code. (2) the <description> CDATA holds ESCAPED html, so the only literal angle brackets in all 14 KB of it are the CDATA delimiters, and fetchcore.TAG (<[^>]+>) therefore eats the entire description as ONE tag: strip_html on the raw field returns 1 CHARACTER and every posting would have been scored on its title alone. _feed_field unescapes before stripping. Measured: with the JD, Senior DevOps Engineer - Healix scores 61; without it, 10. (3) g:expiration_date is the SAME value for all 609 postings (2026-11-27), so it is not a posting date - the RMK reference-date trap in a new costume. Age is left unknown rather than reported as a number that means nothing, which does mean --max-age cannot suppress a stale req here. (4) the title repeats the location - 'Senior DevOps Engineer (Toronto, ON, CA, M5H 0A9)', true of 609 of 609 - and it is stripped only when it matches g:location EXACTLY, because titles like 'Senior Cloud Infrastructure Engineer - Operate (Future Opportunity)' legitimately end in a parenthetical. NOT IN THE FAST LANE, by shape rather than by name: a whole-board feed is 9.16 MB plain and 1.53 MB gzipped, which is the right trade at 26 sweeps a day on the 30-minute lane and the wrong one at 156 on the 5-minute lane, so make_fast.py excludes any target carrying \"feed\" and the next feed board inherits that protection without anyone remembering this note. BILINGUAL: Deloitte posts French copies as separate reqs with their own ids and URLs (217 of 609 titles; the French DevOps req scores 27 beside its English twin's 61), so expect duplicate rows - the same shape as greenhouse/trolley and, as there, not worth a de-duplicating rule. WIDER FINDING, deliberately NOT acted on here: this feed is an RMK-wide capability and jobs.rogers.com and jobs.scotiabank.com both serve it at the same path, where it would replace 10 keyword queries plus a per-posting hydrate with one request and inline JDs. careers.telus.com and jobs.toronto.ca serve a real XML sitemap there instead, so it is per-tenant, not universal. Switching the existing 14 tenants is a separate change needing its own before/after measurement: the search page carries a 28-day reference date the feed does not, and SF_QUERIES reaches titles the feed would surface differently.",
+  "_dayforce_note": "Dayforce (Ceridian) was authorised as an adapter on 2026-12-14 and is NOT being built, on the same robots.txt basis as iCIMS. Recording the whole walk because the data is good and someone will be tempted to re-open it. FIVE employers were waiting on it: WestJet, Questrade, WalterFedy, Canderel and NDT Global - the biggest single platform gap left. TWO SURFACES, and they have OPPOSITE robots. (1) jobs.dayforcehcm.com is the new unified candidate portal and its robots.txt is 24 lines of Cloudflare content-signal boilerplate with ZERO directives - no User-agent, no Disallow - so crawling it is permitted. Four of the five live there: WestJet /en-CA/WestJet/CANDIDATEPORTAL, WalterFedy /en-US/wfad/CANDIDATEPORTAL, NDT Global /en-US/ndtglobal/NDTGLOBAL. But it is a Next.js SPA that renders no postings server-side: the 638 KB page carries one prehydrated query and it is site-info, /jobs 307-redirects to the portal root, the _next/data route returns only i18n and site-info, /sitemap.xml is 404, and an individual job page has NO application/ld+json despite shipping a job-posting-json-ld test id - the JSON-LD is injected client-side. All 38 chunks in the build manifest were downloaded and grepped: the only /api/ literals in 2.3 MB of minified JS are /api/agent/chat, /api/agent/fit and /api/auth/federated-signout. The job search URL is assembled at runtime and is not recoverable from the bundle, so reading this host means executing JavaScript, which no adapter here does and none should. (2) The documented machine-readable feed, /api/{namespace}/V1/JobFeeds?internalJobBoardCode={careerSiteXrefCode}, WORKS and is exactly the shape we want - WestJet returns 229 KB of JSON with Title, full Description, city and date posted, no paging, one request for the whole board. It is also unusable. www.dayforcehcm.com/robots.txt is User-Agent: * / Disallow: /, and the feed 302s off www onto a per-tenant services host that serves its OWN blanket disallow: westjet -> westjet.dayforcehcm.com (robots HTTP 200, not a redirect, Disallow: /), wfad and canderel -> can262-services.dayforcehcm.com (Disallow: /), ndtglobal -> wkdus262.dayforcehcm.com (Disallow: /), and the legacy portal host can63.dayforcehcm.com 301s its robots.txt to www's. Five hosts checked, five blanket disallows. WHY THIS IS STRONGER THAN THE ICIMS CASE, not weaker: Dayforce serves a PERMISSIVE robots.txt on the portal host and a Disallow: / on every host that serves the data, so the restriction is a deliberate distinction by the same operator rather than a default nobody edited. The readable surface is the one we may not read and the permitted surface is the one we cannot read, and that is not an accident to be routed around. Same basis as Porter, Kinaxis, SECURE, AMD, Dillon Consulting and ComPsych on iCIMS, and as SuccessFactors' Disallow: /services/ at Deloitte - see _deloitte_note, where the allowed RSS path existed and was used. Here there is no allowed path. LOOSE END: Questrade's careers page carries no dayforcehcm URL at all, so its namespace was never resolved and the 'Questrade is Dayforce' claim in _careers_fingerprint_note batches 1-3 is unverified - it may be on something else entirely and is worth one fingerprint if the employer matters. The other four are confirmed Dayforce and confirmed unreachable. Do not re-walk this without new evidence that a host's robots.txt has changed.",
+  "_bamboohr_note": "BambooHR, added 2026-12-14 with four employers the fingerprint pass had confirmed and could not reach: OPAL-RT (opalrt), BGC Engineering (bgcengineering), Euna Solutions (euna) and PayByPhone (paybyphone). The token is the SUBDOMAIN, usually the company name with the punctuation removed, and an unknown one answers 302 rather than 200 - a cheaper negative than SmartRecruiters' '200 with totalFound 0'. Euna and PayByPhone were the two the pass recorded as 'token not in page'; both were found by trying the obvious subdomain and both were identity-checked before being added, Euna's JD naming 'Euna's Solutions organization' and PayByPhone's opening 'About PayByPhone' - the test that caught ashby/crux and greenhouse/bold. ROBOTS, the reason this exists and Dayforce does not: every tenant serves its OWN robots.txt at HTTP 200, no redirect, reading 'User-Agent: * / Disallow:' with an EMPTY value, which is RFC 9309's explicit 'nothing is disallowed' rather than an omission; www.bamboohr.com additionally names ClaudeBot with Allow: /. Compare _dayforce_note, where the host that serves the data disallows everything. SHAPE: /careers/list is one GET for the whole board and /careers/{id}/detail is one GET per finalist, so a sweep costs 4 list requests plus a handful of details. TWO TRAPS, both measured rather than guessed. (1) THE LIST CARRIES NO DATE - every datePosted in /careers/list is null and the real one is only on detail, so hydrate here is not enrichment, it is the only thing between the tracker and an evergreen req; OPAL-RT was carrying one dated 2025-07-04, seventeen months old, on the day this was written. Pass 1 reports age None deliberately and main() re-applies --max-age after hydrate. (2) `location` and `atsLocation` are ALTERNATIVES, not a field and a dead twin. A posting filed against a BambooHR location has location {city,state} and atsLocation all-null; one filed as free text has it the other way round and carries locationType 1. Measured across all four boards, 13 of 119 postings are the second shape, and reading only `location` hands every one of them an empty string - which classifies OTHER and is dropped by the geo filter in PASS 1, before hydrate runs and without being reported as suppressed anywhere. All 13 are UK, US and Japan roles that should be dropped, which is exactly why that bug would have sat unnoticed until the first Canadian one. atsLocation carries BOTH `state` and `province` and fills whichever suits the country, so reading `state` alone would lose the province on precisely those rows. NO COUNTRY IN THE PRIMARY FIELD: `location` gives only city and state, so the province NAME is the whole basis for classifying a Montreal req - measured, 'Montreal, Quebec', 'Oakville, Ontario' and 'Vancouver, British Columbia' all read CA while 'Nanjing, Jiangsu', 'Beijing, North China', 'Wheat Ridge, Colorado' and \"Clermont-Ferrand, Cournon-d'Auvergne\" all read OTHER, so no country needs appending and hydrate deliberately leaves the location alone. FIRST READ, 119 postings over the four boards, 71 in a Canadian province, two crossing the tracking threshold inside the 30-day window: OPAL-RT 'DevOps' in Montreal at 44 (github actions, grafana, kubernetes, terraform, aws, bash, ci/cd, docker, jenkins, linux), posted 2026-11-20; and Euna 'Senior Cloud Engineer' in Oakville ON at 30, posted 2026-11-19. Correctly held back: PayByPhone's 'Site Reliability Engineer' in Vancouver scores 36 but is 105 days old, and Euna's 'DevOps Developer - Euna Grants' in Oakville is 39 - both outside --max-age 30, which is the hydrate pass doing its job. BGC Engineering returns 37 postings with 25 in Canada and ZERO title matches; it is a geotechnical consultancy and is kept on the same reasoning as CrowdStrike rather than AgeCare - the board is engineering, the current snapshot simply has no infrastructure work on it. DUPLICATES EXPECTED: Euna posts the same req twice under two cities (Oakville and Atlanta for both Senior Cloud Engineer and DevOps Developer), so expect paired rows with one scoring CA and one OTHER - the same shape as greenhouse/trolley and Deloitte's bilingual pairs, and as there it is not worth a de-duplicating rule.",
   "insightglobal": [
     {
       "name": "Insight Global"
@@ -1154,8 +1288,22 @@
   ],
   "_insightglobal_note": "Insight Global, added 2026-10-23 (found through a recruiter). A STAFFING AGENCY running its own job board, so like amazon it is an in-house ATS that harvest.py and discover.py --company cannot fingerprint. One entry covers all of Canada: the adapter enumerates the 13 province codes through the server-side filter.locations facet - 282 active Canadian reqs in ~11 requests - instead of running keyword queries, because the endpoint ORs loosely (`platform engineer` claims 1,486 hits, nearly all US) and keyword runs truncated while finding fewer Canadian rows. Override the province list per target with \"provinces\". Do NOT filter on administrativeArea locally: in this feed CA means California, and Indian state codes (TG, KA, MH, AN) appear too - the location facet is the only country-safe filter. Public endpoint under /all/ and no token: the SPA uses /my/jobs when signed in and /all/jobs when anonymous, and only /my/ answers 401. Descriptions come from the per-req summary in the hydrate pass; robots.txt permits job search and job pages and disallows only the logged-in areas.",
   "_speedrun_note": "speedrun-talent-network.com (and talent networks like it) is NOT pollable and is deliberately hostile to collection. (1) HONEYPOTS: robots.txt disallows /jobs/*-ad00000 and the jobs sitemap LISTS those 12 URLs (ids ad000001..ad00000c, fabricated employers - Marrowline System, Quillhaven Labs, Umbralight Security), so a scraper that trusts the sitemap and ignores robots.txt is caught. Filter on the exact robots pattern '-ad00000': 104 REAL postings have a random hash that merely starts with 'ad' (saronic-ad3c297a), so a loose '-ad' filter silently drops them. (2) GATE: every /jobs/<slug>, /companies/<slug> and /api/jobs sits behind a Cloudflare MANAGED challenge (403, cType:'managed'); only robots.txt, /sitemaps/*, / and /collections/* are edge-cached and open. Passing that means fingerprint spoofing - the reason we declined Njoyn/Radware - and it would buy no JD and no canonical apply URL anyway. So there is no adapter and should not be one. WHAT IT IS GOOD FOR: /sitemaps/companies.xml (776 employers) and /collections/* are robots-allowed, making this a DISCOVERY source. Resolve each company to its own ATS with discover.py and poll that instead. 59 boards came in this way on 2026-10-26: 9 the user named (supabase, vultr, apollo-graphql, clerk, elevenlabs, close, metabase, databento, customerio) and 26 from the remote-first collection. IDENTITY TEST - reuse this. A bare company word often resolves to the WRONG firm's board. Because the network mirrors real ATS boards (apollo-graphql: 9 postings on Ashby, 9 slugs in the sitemap), you can confirm identity with zero extra requests by matching ATS job titles against the '<title>-<company>-<8hex>' slugs in sitemaps/jobs.xml. It caught two impostors that a name probe accepted: ashby/crux (1/19 titles overlap) and greenhouse/bold (0/4) are different companies. 26 of 28 scored >=50% and were kept. NOT added to devops_vendors on purpose: that list gates the vendor-family title rules, so it would make 'Support Engineer (AMER)' at Supabase and 'Technical Support Engineer' at Vultr eligible at tier 4 - the support roles excluded by request. RATE LIMIT: brute-probing name variants across 4 platforms for ~80 companies earned an HTTP 429 from api.ashbyhq.com (it recovered within minutes). job_radar's _req has backoff and was unaffected, but batch discovery against Ashby should be split and paced. 34 remote-first companies are still unprobed (palmstreet..yuno, incl. sourcegraph, resend, vantage, socket-dev, truffle-security, rasa) - resume in small batches. SECOND PASS (the remaining 39 companies, probed in paced batches of 8 after the first unpaced run earned a 429): 27 hits, 24 kept. The identity test rejected two more impostors a name probe accepted - ashby/nomic (0/2 title overlap, a biotech posting 'Flow Cytometry Systems Engineer', not Speedrun's Nomic) and lever/propelsoftware (1/7; Propel is really on ashby/propel at 7/7, and the Lever board was dangling a tempting 'Tech Lead - DevOps & Reliability' that belongs to a different company). recruitee/propel was excluded by the standing recruitee decision, not by the identity test - see _recruitee_note. VOLUME WARNING: these 24 add 5,346 postings per sweep and 5,104 of those come from three boards that currently match NOTHING - lever/tsmg (4,448 postings, a Google Maps field-data operation), lever/weloglobal (471, localisation crowd work) and ashby/talkiatry (185, clinical). All three are identity-confirmed (tsmg 20/20, weloglobal 9/9, talkiatry 183/183) so they are the right companies; they are simply mass-hiring boards. Drop them if sweep cost matters more than the chance they ever post infrastructure work. The six tier-3+ roles these 24 surfaced all sit in buckets we drop: ashby/phantom 'Staff DevOps Engineer (Platform)' and 'Staff Software Engineer (SRE)' are filed bare 'Remote', ashby/resend's two 'Platform Engineer' reqs are filed bare 'Americas' (NOT matched - 'Americas Remote' is, bare 'Americas' is not), greenhouse/rise8 'Platform Engineer III' is bare 'Remote', and ashby/sentilink 'Senior Data Platform Engineer' is US-ONLY.",
-  "_dead_boards_note": "greenhouse/goose removed 2026-10-26: HTTP 404 on every sweep. It was a real board once - board_health still holds last_count=28, best_count=28 - so the company retired the board, changed ATS or was acquired. No name variant answers (goose, goosefx, gooseinsurance, gooseai all 404) and discover.py --company finds nothing, so there is nothing to re-point it at. A 404 board is not free: it raised a 'Dead boards' line in every digest, 13 times in the last 200 log lines alone, which is how a real outage gets ignored. If the company resurfaces, discover.py --url <careers page> first.",
-  "_cibc_max_pages_note": "CIBC carries max_pages=15, which is the SAME depth as the WD_MAX_PAGES default - nothing is fetched differently. The only effect is that fetch_workday treats an explicit max_pages as shallow_by_choice and stops filing the target under WD_TRUNCATED. Measured before deciding: CIBC's 'linux' query reports ~505 Canadian reqs and the 15-page ceiling reads 300. Fetching the skipped tail (205 rows, offsets 300-505) returned exactly ONE title the rules match - 'Sr Consultant - Business System Analyst' - an analyst role excluded by request anyway. Raising the ceiling would cost up to ~11 extra requests per query across 13 WD_QUERIES, every 30 minutes, against the tenant family that once produced 285 rate-limit errors in a day, to surface a job we would drop. Workday front-loads relevance, so the tail is administrative overflow. Re-measure before changing this.",
+  "_dead_boards_note": "greenhouse/goose removed 2026-10-26: HTTP 404 on every sweep. It was a real board once - board_health still holds last_count=28, best_count=28 - so the company retired the board, changed ATS or was acquired. No name variant answers (goose, goosefx, gooseinsurance, gooseai all 404) and discover.py --company finds nothing, so there is nothing to re-point it at. A 404 board is not free: it raised a 'Dead boards' line in every digest, 13 times in the last 200 log lines alone, which is how a real outage gets ignored. If the company resurfaces, discover.py --url <careers page> first. 2026-12-16: buildops, cribl, kevgroup and layerzerolabs left Greenhouse for Ashby and were moved there, kevgroup under the new token kev-group. BuildOps and LayerZero link Ashby from their own careers pages; the Cribl and KEV Group boards name cribl.io and kevgroup.com as their site. greenhouse/comet and lever/harmony removed: both 404. Nothing was found for Comet. ashby/harmony answers with 16 postings for harmony.io, none of them in Canada, and nothing on record proves it is the same company as the lever token, so it was NOT added.",
+  "_cibc_max_pages_note": "CIBC carries max_pages=15, which is the SAME depth as the WD_MAX_PAGES default - nothing is fetched differently. The only effect is that fetch_workday treats an explicit max_pages as shallow_by_choice and stops filing the target under WD_TRUNCATED. Measured before deciding: CIBC's 'linux' query reports ~505 Canadian reqs and the 15-page ceiling reads 300. Fetching the skipped tail (205 rows, offsets 300-505) returned exactly ONE title the rules match - 'Sr Consultant - Business System Analyst' - an analyst role excluded by request anyway. Raising the ceiling would cost up to ~11 extra requests per query across 13 WD_QUERIES, every 30 minutes, against the tenant family that once produced 285 rate-limit errors in a day, to surface a job we would drop. Workday front-loads relevance, so the tail is administrative overflow. Re-measure before changing this. UPDATE 2026-11-24: the arithmetic in this note is the OLD read and the conclusion may no longer hold. CIBC's ~505 Canadian reqs now sit under the default full-read budget of 1,200 rows, so dropping its max_pages would cost ~11 extra requests in TOTAL (26 pages instead of 15) rather than ~143 (11 extra per query across 13 queries). Re-measure the tail before deciding, because the premise this was settled on has changed by an order of magnitude.",
   "_airbnb_note": "greenhouse/airbnb added 2026-10-26, 189 reqs. Two tokens answer 200 and only one is real: api.smartrecruiters.com/v1/companies/airbnb/postings returns totalFound=0 - a registered but unused account - so do NOT add a smartrecruiters/Airbnb target on the strength of its status code. A bare 'Remote' at Airbnb means US-ONLY, never global: both infra reqs checked ('Senior Systems Engineer, Tech Foundations', 'Staff Software Engineer, Cloud Infrastructure') say 'This position is US - Remote Eligible ... you must live in a state where Airbnb, Inc. has a registered entity' and one lists the approved states outright. The GLOBAL rule correctly ignores a bare 'Remote' for exactly this reason - do not loosen it to catch Airbnb. Expect zero matches for now: of 189 reqs, 10 are Canadian and every one is a Premium Support / Safety / Delivery Excellence role, while the 4 tier-3+ infra reqs are US-only or Bangalore. It earns its one request per sweep as future coverage - Airbnb has registered entities in ON and QC, so a Canadian infra req is possible. Airbnb is deliberately NOT in devops_vendors: it is a marketplace, not a DevOps tool vendor, and adding it would make the vendor-family rules admit those 10 support reqs at tier 4 - the support roles excluded by request.",
-  "_mail_employer_note": "11 boards added 2026-10-27, all resolved from LinkedIn job-alert mail by employer NAME rather than by a link in the message: ashby/maintainx, ashby/facilityos, ashby/reflow, lever/bosonai, lever/shyftlabs, lever/smiledigitalhealth, greenhouse/coconutsoftware, greenhouse/cresta, greenhouse/layerzerolabs, greenhouse/practicebetter, greenhouse/trolley. ~400 postings/sweep, and unusually Canada-dense for new boards - trolley 23/26, smiledigitalhealth 12/16, shyftlabs 17/25, coconutsoftware 3/3, layerzerolabs 6/7, maintainx 98/197 - because they came from alerts already filtered to Canadian DevOps titles rather than from a remote-jobs directory. Every one was vetted on the title that put it in the mail: the employer is in the alert BECAUSE of that req, so a board still listing it is that employer's board. greenhouse/nasdaq was REJECTED by exactly that test and is deliberately absent - it answers 200 with 2 postings, an AVP and a sysadmin, and nothing resembling the mailed 'DevOps Cloud Engineer', so it is a satellite board or a different entity; Nasdaq proper is almost certainly a Workday tenant. NOTE greenhouse/trolley posts every req twice, once per official language ('SRE/DevOps Developer' and 'Developpeur-euse SRE / DevOps'), so its French copies will surface as separate rows - same shape as the avature locale problem, but only 26 postings so it is not worth a de-duplicating rule. See the mail-pipeline section in ARCHITECTURE.md; re-runnable with 'inbox.py --employers' and extended with 'inbox.py --add-employer-boards'."
+  "_mail_employer_note": "11 boards added 2026-10-27, all resolved from LinkedIn job-alert mail by employer NAME rather than by a link in the message: ashby/maintainx, ashby/facilityos, ashby/reflow, lever/bosonai, lever/shyftlabs, lever/smiledigitalhealth, greenhouse/coconutsoftware, greenhouse/cresta, greenhouse/layerzerolabs, greenhouse/practicebetter, greenhouse/trolley. ~400 postings/sweep, and unusually Canada-dense for new boards - trolley 23/26, smiledigitalhealth 12/16, shyftlabs 17/25, coconutsoftware 3/3, layerzerolabs 6/7, maintainx 98/197 - because they came from alerts already filtered to Canadian DevOps titles rather than from a remote-jobs directory. Every one was vetted on the title that put it in the mail: the employer is in the alert BECAUSE of that req, so a board still listing it is that employer's board. greenhouse/nasdaq was REJECTED by exactly that test and is deliberately absent - it answers 200 with 2 postings, an AVP and a sysadmin, and nothing resembling the mailed 'DevOps Cloud Engineer', so it is a satellite board or a different entity; Nasdaq proper is almost certainly a Workday tenant. NOTE greenhouse/trolley posts every req twice, once per official language ('SRE/DevOps Developer' and 'Developpeur-euse SRE / DevOps'), so its French copies will surface as separate rows - same shape as the avature locale problem, but only 26 postings so it is not worth a de-duplicating rule. See the mail-pipeline section in ARCHITECTURE.md; re-runnable with 'inbox.py --employers' and extended with 'inbox.py --add-employer-boards'.",
+  "_moved_note_2026_12_19": "Six boards that answered normally with zero postings had moved. upgrade: Greenhouse -> Ashby (same token). tucows: its careers pages now read Greenhouse board remotetcx ('Tucows Inc.'). VeoliaEnvironnementSA: SmartRecruiters company id is now Veolia. Gameloft: SmartRecruiters -> gameloft.teamtailor.com. kentik: acquired by Infoblox, whose careers page is Oracle efpv.fa.us6.oraclecloud.com site CX_1 - added as Infoblox. sanctuary: left Ashby for careers.kula.ai/sanctuary-ai, which has no adapter, so it is removed rather than left reading zero. Checked and left alone because the employer's own careers page still points at the board we read and it is simply empty: amwell, liveperson, wingspan, trufflesecurity, spectrum (Greenhouse); deepgenomics, nimbus (Lever); flux, nansen (Ashby); mlabs (Workable); auctria (Breezy). Not determined: coursera (careers.coursera.com answers 202 with an empty body), fiscalnote (403), Autodesk (Workday, bot-challenged).",
+  "_scope": {
+    "smartrecruiters": {
+      "Veolia": {
+        "countries": [
+          "ca"
+        ],
+        "remote_countries": [
+          "us"
+        ]
+      }
+    }
+  },
+  "_scope_note": "A company too large to read whole is read by country instead. Veolia lists 2,465 postings and the SmartRecruiters adapter stops at 500, which covered 18 of its 37 Canadian ones on 2026-12-19. `countries` reads every posting located there; `remote_countries` reads only the REMOTE postings located there, and each of those is kept only if its description says someone in Canada may take it (job_radar.CANADA_ELIGIBLE) - measured the same day, 2 of Veolia's 36 US remote postings did. The token itself stays a plain string in the smartrecruiters list, so board_health still samples the whole company."
 }

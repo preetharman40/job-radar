@@ -248,6 +248,52 @@ WD_PAGE = 20
 # deeper paging, give that one target "max_pages" instead of moving this.
 WD_MAX_PAGES = 15
 
+# Page budget for the FULL-LIST read (one empty searchText per tenant). The
+# keyword budget above can be shallow because a term is itself a filter; an
+# empty query has nothing but paging, so the ceiling is the only thing between
+# us and a truncated board. Sized from the largest Canadian req count on
+# record - TD's ~1,029, per the note above probe_canada - with room over it.
+WD_FULL_MAX_PAGES = 60
+
+# Requests against ONE board in the worst case: the full-list read, plus the
+# keyword fallback when that read is refused.
+#
+# This is the WIRE cost, and it is NOT the unit the accepted-refusal ceilings
+# are in. Those count error LINES in the digest, one per task, so 50 dark
+# tenants are 50 lines standing in front of 50 x 14 real refusals. Sizing a
+# ceiling from this number was the bug of 2026-11-25 - see _accepted in
+# targets.json. Kept because the distance between 50 and 700 is the only
+# record of what a dark run actually costs, and nothing else measures it.
+WD_WORST_REQUESTS_PER_BOARD = 1 + len(WD_QUERIES)
+
+# Most rows a DEFAULT full read will page through before giving up and using
+# the keyword terms instead. The server reports `total` on page one, so this
+# is checked against the tenant's OWN count rather than guessed from config -
+# the difference between reading UBC's whole 123-row board and paging PwC's
+# 3,859 global reqs. One wasted request when it trips.
+#
+# A target that pins max_pages gets this scaled to ITS budget, so the rule is
+# the same everywhere: read the board in full, or do not read it that way at
+# all. That makes a silently truncated full read structurally impossible -
+# which is the failure the old blind two-page ceiling used to produce.
+WD_FULL_MAX_ROWS = WD_FULL_MAX_PAGES * WD_PAGE
+
+
+class _TooBig(Exception):
+    """Internal: `total` on page one exceeded WD_FULL_MAX_ROWS."""
+
+
+# Which read each tenant actually got, and why, for the run footer. The choice
+# is made per tenant from live facet detection, so it is not predictable from
+# the config alone and has to be reported rather than assumed.
+WD_READS = []
+_WD_READ_LOCK = threading.Lock()
+
+# How many keyword terms each tenant answered, as name -> (answered, asked).
+# A tenant raises no error when ANY term gets through, so without this a board
+# read on 2 of its 13 terms is indistinguishable from one read on all of them.
+WD_TERMS = {}
+
 # Queries that hit WD_MAX_PAGES with rows still unread. Silent truncation is the
 # bug being fixed here, so hitting the new ceiling is recorded and surfaced in
 # the run footer instead of being swallowed a second time.
@@ -262,21 +308,123 @@ def _wd_sem(tenant):
         return _WD_SEM[tenant]
 
 
-def fetch_workday(t):
-    with _wd_sem(t.get("tenant", "")):
-        """Fetch ONE keyword query against one tenant.
+def _wd_page(api, applied, query, max_pages, shallow_by_choice,
+             name, base, site, tenant, max_rows=None):
+    """Page ONE searchText to exhaustion. -> [job dict].
 
-        main() expands each Workday target into one task per query so the shared
-        thread pool parallelises them; doing all ten queries inline made a 9-tenant
-        run take minutes.
-        """
+    Pulled out of fetch_workday so the full-list read and the keyword
+    fallback share exactly one paging implementation; they differ only in the
+    query string, the page budget, and whether max_rows is enforced.
+
+    max_rows raises _TooBig after page one when the tenant reports more rows
+    than we are willing to page. Only the full read passes it: a keyword
+    query is already bounded by the term.
+    """
+    out, offset, total = [], 0, None
+    for _ in range(max_pages):
+        d = req(api, {"appliedFacets": applied, "limit": WD_PAGE,
+                       "offset": offset, "searchText": query})
+        posts = d.get("jobPostings", [])
+        if not posts:
+            break
+        for j in posts:
+            path = j.get("externalPath", "")
+            loc = wd_location(j)
+            out.append(job("workday", name, j.get("title", ""), loc,
+                           f"{base}/en-US/{site}{path}",
+                           j.get("postedOn", ""), wd_age(j.get("postedOn")),
+                           f"{j.get('title','')} {loc} {j.get('remoteType','')}",
+                           hyd=("workday", f"{base}/wday/cxs/{tenant}/{site}{path}")))
+        # `total` is reported only on page 1; later pages say 0, so capture
+        # it once and page to it instead of guessing a ceiling.
+        if total is None:
+            total = d.get("total") or 0
+            # Checked AFTER the rows of page one are kept, so the request is
+            # not wasted twice, and before page two, so a 3,859-req board
+            # costs exactly one request to rule out.
+            if max_rows is not None and total > max_rows:
+                raise _TooBig(f"{total} rows")
+        offset += WD_PAGE
+        # A short page is the end of the result set whatever `total` says -
+        # checked first so a tenant that omits or zeroes `total` still pages
+        # correctly rather than stopping after one page.
+        if len(posts) < WD_PAGE:
+            break
+        if total and offset >= total:
+            break
+    else:
+        if total and total > offset and not shallow_by_choice:
+            with _WD_TRUNC_LOCK:
+                WD_TRUNCATED.append(
+                    f"workday/{name} · {query!r}: read {offset} of {total} "
+                    f"({max_pages} pages)")
+    return out
+
+
+def _wd_keywords(api, applied, max_pages, shallow_by_choice,
+                 name, base, site, tenant):
+    """The old read: every WD_QUERIES term, merged and de-duplicated.
+
+    Still the right answer in two cases, so it is kept rather than deleted:
+
+      * no country facet. An empty searchText against a tenant with no
+        Country facet is its ENTIRE GLOBAL board - PwC is 3,859 reqs - and
+        paging has no other bound. A keyword is itself the bound.
+      * the full read was refused. Cloudflare's challenge is served per
+        request, so 13 queries are 13 independent chances where one is one.
+        Measured 2026-11-24: RBC, TD, BMO and CIBC each got 1-4 of 13 terms
+        through while every single-request attempt was refused. Dropping to
+        one query would have turned a trickle into nothing.
+
+    Runs SEQUENTIALLY: the caller holds the per-tenant semaphore for the
+    whole call, and concurrency against a challenged tenant is not the
+    problem anyway - serialising measured WORSE than bursting, 50 refusals
+    against 39 out of 52.
+    """
+    out, seen, last, got = [], set(), None, 0
+    for q in WD_QUERIES:
+        try:
+            rows = _wd_page(api, applied, q, max_pages, shallow_by_choice,
+                            name, base, site, tenant)
+        except Exception as e:
+            last = e
+            continue
+        got += 1
+        for j in rows:
+            if j["url"] not in seen:
+                seen.add(j["url"])
+                out.append(j)
+    # Every term refused is a refused BOARD, and board_health has to see that
+    # as an error rather than as an empty board - the two need opposite
+    # remedies and "0 jobs" is the signature of a dead token.
+    with _WD_READ_LOCK:
+        WD_TERMS[name] = (got, len(WD_QUERIES))
+    if not out and last is not None:
+        raise last
+    return out
+
+
+def fetch_workday(t):
+    """Read ONE tenant.
+
+    The full Canadian list in one empty query where that is bounded and
+    allowed, falling back to the keyword terms where it is not.
+
+    Measured 2026-11-24 against the four tenants Cloudflare does not
+    challenge, an empty searchText is a strict SUPERSET of all 13 keyword
+    terms - UBC 123 jobs against 29, Desjardins 296 against 107, HOOPP 27
+    against 13, AIMCo 7 against 7 - and in every case ZERO jobs that a
+    keyword found and the empty query missed. The keyword read was never a
+    filter we wanted; it was a workaround for paging cost, and it silently
+    dropped every req whose text happened to miss all 13 terms.
+    """
+    with _wd_sem(t.get("tenant", "")):
         tenant, cluster, site = t["tenant"], t["cluster"], t["site"]
         base = f"https://{tenant}.{cluster}.myworkdayjobs.com"
         api = f"{base}/wday/cxs/{tenant}/{site}/jobs"
         facet = t.get("country_facet") or _wd_country_facet(api)
         applied = {facet: [WD_CANADA]} if facet else {}
         name = t.get("name", tenant)
-        query = t.get("_query", "")
 
         # An explicit per-target max_pages is a DELIBERATE shallow read, so it
         # must not be reported as accidental truncation. PwC is the case this
@@ -285,54 +433,76 @@ def fetch_workday(t):
         # half hour would train the reader to ignore WD_TRUNCATED, which is the
         # register that caught CIBC. Only the global default warns.
         want = t.get("max_pages")
-        max_pages = int(want or WD_MAX_PAGES)
-        shallow_by_choice = bool(want)
-        out, offset, total = [], 0, None
-        for _ in range(max_pages):
-            d = req(api, {"appliedFacets": applied, "limit": WD_PAGE,
-                           "offset": offset, "searchText": query})
-            posts = d.get("jobPostings", [])
-            if not posts:
-                break
-            for j in posts:
-                path = j.get("externalPath", "")
-                loc = wd_location(j)
-                out.append(job("workday", name, j.get("title", ""), loc,
-                               f"{base}/en-US/{site}{path}",
-                               j.get("postedOn", ""), wd_age(j.get("postedOn")),
-                               f"{j.get('title','')} {loc} {j.get('remoteType','')}",
-                               hyd=("workday", f"{base}/wday/cxs/{tenant}/{site}{path}")))
-            # `total` is reported only on page 1; later pages say 0, so capture
-            # it once and page to it instead of guessing a ceiling.
-            if total is None:
-                total = d.get("total") or 0
-            offset += WD_PAGE
-            # A short page is the end of the result set whatever `total` says -
-            # checked first so a tenant that omits or zeroes `total` still pages
-            # correctly rather than stopping after one page.
-            if len(posts) < WD_PAGE:
-                break
-            if total and offset >= total:
-                break
-        else:
-            if total and total > offset and not shallow_by_choice:
-                with _WD_TRUNC_LOCK:
-                    WD_TRUNCATED.append(
-                        f"workday/{name} · {query!r}: read {offset} of {total} "
-                        f"({max_pages} pages)")
-        return out
+        shallow = bool(want)
+        kw_pages = int(want or WD_MAX_PAGES)
+
+        def note(how, why):
+            with _WD_READ_LOCK:
+                WD_READS.append((name, how, why))
+
+        # A caller that names a term wants exactly that term: board_health's
+        # single probe, and the fallback below. Empty string is not a term.
+        query = t.get("_query") or ""
+        if query:
+            return _wd_page(api, applied, query, kw_pages, shallow,
+                            name, base, site, tenant)
+
+        # The facet is an OPTIMISER here, not a gate. Gating on it was the
+        # first version of this and it was wrong: 35 of 50 tenants have no
+        # country_facet in the config, so gating sent UBC (123 rows), its
+        # whole board already Canadian, back to a 29-row keyword read. What
+        # actually needs bounding is the number of rows, and the tenant
+        # reports that itself on page one.
+        # The cap is always the page budget in rows, INCLUDING when a target
+        # pins max_pages. Exempting a pinned budget was the second version of
+        # this and it was also wrong: PwC pins max_pages=2 and has no country
+        # facet, so an exempt full read would have been the top 40 rows of a
+        # 3,859-req GLOBAL board by relevance, where 13 keyword rankings of
+        # the same 2 pages actually find the Canadian infra roles. Scaling the
+        # cap with the budget sends both PwC (3,859 > 40) and CIBC (~505 >
+        # 300) to keywords, which is what they were already doing, and leaves
+        # the full read for boards that fit it whole.
+        full_pages = int(want or WD_FULL_MAX_PAGES)
+        try:
+            rows = _wd_page(api, applied, "", full_pages,
+                            shallow, name, base, site, tenant,
+                            max_rows=full_pages * WD_PAGE)
+        except _TooBig as e:
+            note("keywords", f"board too big to page ({e})")
+            return _wd_keywords(api, applied, kw_pages, shallow,
+                                name, base, site, tenant)
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if code not in (403, 429):
+                raise
+            note("keywords", f"full read refused HTTP {code}")
+            return _wd_keywords(api, applied, kw_pages, shallow,
+                                name, base, site, tenant)
+        note("full", f"{len(rows)} rows{'' if facet else ' (no facet)'}")
+        return rows
 
 
 def expand(tok):
-    """One task per search term: Workday has no "all IT jobs" view, so the
-    board is swept once per query and the results de-duplicated downstream."""
-    return [{**tok, "_query": q} for q in WD_QUERIES]
+    """ONE task per tenant, not one per search term.
+
+    This used to fan out across WD_QUERIES because paging a whole enterprise
+    board looked too expensive - the note above probe_canada works it out at
+    ~51 requests for TD. The arithmetic was right and the conclusion was
+    wrong: 13 terms against 50 tenants is 650 requests a run BEFORE paging,
+    which is more than reading every board in full, and it bought worse
+    coverage. fetch_workday now decides per tenant how to read it.
+    """
+    return [{**tok, "_query": ""}]
+
 
 def hydrate(j, kind):
     """The posting detail carries the real description, the exact start date,
     and - behind a "N Locations" placeholder - the actual city list."""
     d = req(kind[1])
     ji = d.get("jobPostingInfo") or {}
+    if not ji:
+        # A 200 with no posting in it is a miss, not an empty description.
+        raise ValueError("no jobPostingInfo in the detail response")
     j["blob"] += " " + strip_html(ji.get("jobDescription", ""))[:8000]
     if WD_NLOC.match(j.get("location") or ""):
         locs = [ji.get("location") or ""]

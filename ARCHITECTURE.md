@@ -2173,7 +2173,8 @@ employer in Alberta and was previously on the manual-check list.
 
 The job list is client-side, but it is driven by a plain JSON facet API:
 
-    GET /ajax/jobs/<search_id>/add/<facet>/<value>
+    GET /ajax/jobs/<search_id>/add/<facet>/<value>      (search_id: read off
+                                                         /jobs/search each run)
       -> {"Status":"OK","UserMessage":"<count>","Result":"<new_search_id>"}
 
 Adding a facet does not return jobs; it mints a **new search id** that you then
@@ -4098,3 +4099,384 @@ One board left the lane against the previous 71: `successfactors/Celestica`.
 Thirty rejoined, including the eight the veto had evicted *on merit* — they are
 back because they produce other things that still pass, not because the history
 was taken at face value.
+
+## A missing description is not a low score (2026-12-17)
+
+BMO's "AI & Agentic Platform DevOps Engineer" was found on 2026-12-11 and
+never reached the phone or the tracker. Its description request failed,
+`hydrate()` had `except Exception: pass`, and the posting was scored on its
+title: 14 against a threshold of 15. It was then claimed in `seen`, which made
+the miss permanent. With the description it scores 82. Since 2026-12-07 it had
+happened to 12 of 16 new Workday postings.
+
+A posting whose description fails now goes to `pending_jd` instead of `seen`:
+
+- **Over the threshold on its title alone:** filed at once, labelled.
+- **Under it:** held, and retried at every poll its platform is due. The full
+  sweep retries it even when that board read did not list it, because a
+  challenged tenant answers only some search terms. `_cadence` and `_paused`
+  still apply, so this is not a way round either.
+- **After 24h and at least 4 tries:** filed anyway, past the threshold and
+  labelled "score is title only". The try count is there for an outage, when
+  the clock runs and nothing is retried.
+- **Withdrawn while waiting** (404, 410, or Workday's 403 with S22): let go,
+  and named in the digest.
+
+The hold and the claim are written in one transaction, so a posting is always
+in one table or the other. `pending.py` lists what is waiting, the morning
+check prints it, and anything held over 72h fails the selftest.
+
+## Rippling and Oracle were scored on titles (2026-12-18)
+
+The retry above only helps a posting whose description fetch *failed*. Two
+platforms never made the fetch at all. Rippling and Oracle were filed with the
+platforms that "deliver the description in the list call", and neither list
+does: Rippling returns five keys (name, url, uuid, department, location) and
+Oracle's `findReqs` returns the title, location and job family. Measured across
+every board on 2026-12-17, the text beyond title and location was 1 character
+on Rippling (21 boards) and 6 on Oracle (3 boards). A mid-level tier-4 title
+with no description scores 14, one under the tracking threshold, so over three
+months ten postings matched on those boards and none was tracked.
+
+Both now have a `hydrate()`:
+
+- **Rippling** — `…/board/{token}/jobs/{uuid}`. `description` is an object with
+  `role` and `company`; both are read, because nesto files the whole posting
+  under `company`. `createdOn` is not used as a posting date: it is when the
+  record was made, and feeding it to `--max-age` would drop postings this
+  platform has always shown.
+- **Oracle** — `recruitingCEJobRequisitionDetails`, finder `ById`, with the
+  site number. Description, responsibilities and qualifications are read;
+  `CorporateDescriptionStr` (the employer's own blurb) is not.
+
+A failed read goes through the same hold-and-retry as every other platform.
+
+The wider fault was an unmeasured claim. `adapters.IN_LIST` now names the
+platforms that claim to list descriptions, import fails if a platform has
+neither a `hydrate()` nor an entry there, and selftest reads one live board
+per listed platform and fails if the median text beyond the title is under
+150 characters. `html` (one board, City of Calgary) is the declared exception
+in `adapters.TITLE_ONLY`: its list page carries titles only and it has no
+description fetch yet. *(This paragraph first named Alberta Health Services
+as the `html` board. That was wrong: AHS is the Taleo board. See below.)*
+
+## Alberta Health Services: an expired search id and a teaser (2026-12-19)
+
+Two faults on the one Taleo board, found while adding its description fetch.
+
+**The search id expired.** Every facet call hangs off a base search id, and
+`targets.json` stored one (`146469417`) that had worked since October. On the
+night of 2026-12-18 it began answering HTTP 500, and its result page 404. All
+six queries failed on every sweep, and because the adapter wrapped each call
+in `except: return []`, the board reported zero postings rather than an error.
+Nothing flagged it; it was found by hand the next morning. The adapter now
+reads the current id off the site's own `/jobs/search` page, once per run, and
+`search_id` is gone from the target. A refused facet call, a bad `Status`, or
+a search page with no id is raised, so the sweep footer and board health see a
+broken board as broken. A query that matches nothing is still just empty.
+
+**The list is a teaser.** The result card carries about 270 characters of the
+posting. That was enough to pass the first version of the selftest measurement
+(threshold 150) and not enough to score on. Taleo now has a `hydrate()` that
+reads the posting page and takes the `job_description` block, which contains
+the qualifications, and stops at the first block after it: the rest of the
+page is 30 KB of search box, related links and footer. The selftest threshold
+is now 1000 characters; the platforms that really list descriptions measure
+3,800 and up.
+
+## City of Calgary: the last board scored on titles (2026-12-19)
+
+The generic `html` adapter reads one board, the City of Calgary careers page:
+a table of titles and closing dates, 71 characters beyond the title. Postings
+link to the City's PeopleSoft site, which answers "You must have cookies
+enabled" to a client that will not carry its session cookie across its own
+redirect, so the description had never been read.
+
+A target now carries a `description` block: a `start` regex, an `end` regex
+and a `cookies` flag. The posting is split across four `DESCRLONG` blocks, so
+the text runs from the first `start` match to the first `end` after the last
+one. The cookie jar lives for one request; there is no login and no stored
+session, and `recruiting.calgary.ca` publishes no robots.txt.
+
+With that, `adapters.TITLE_ONLY` is empty and `IN_LIST` is down to six
+platforms, each measured by selftest. Selftest also fails on any `html` target
+with no `description` block, since that is a board scored on titles.
+
+## Board health never forgot a board (2026-12-19)
+
+`board_health` only ever added rows. A board taken out of `targets.json` kept
+its last row for good, and since boards are usually removed because they are
+erroring, that row said "did not answer". The morning check listed eight dead
+boards on 2026-12-19; seven had been removed on the 16th (four moved to Ashby,
+three dropped), and the selftest's dark-platform fraction was counting them.
+
+Each health run now starts by forgetting boards that are no longer configured,
+and `board_health.py --prune` does only that. A paused platform's boards are
+still configured and are kept. If more than 25 rows would go, or the config
+lists no boards at all, nothing is removed: that is a damaged `targets.json`,
+not a tidy-up, and it must not take the `best_count` history with it.
+
+The one board that really was dead, `greenhouse/technology`, is removed. It
+answered 404 on both the US and EU hosts and had one posting at its best.
+
+## A board that answers with nothing may have moved (2026-12-19)
+
+Twenty boards were answering 200 with zero postings. A zero is not an error,
+so nothing flags it beyond the health lane's regression alert, and a same-name
+probe of the other platforms finds only the easy cases. Each employer's own
+careers page was read to see what it links to today. Six had moved:
+
+| was | now |
+|---|---|
+| `greenhouse/upgrade` | `ashby/upgrade` |
+| `greenhouse/tucows` | `greenhouse/remotetcx` (board name "Tucows Inc.") |
+| `smartrecruiters/VeoliaEnvironnementSA` | `smartrecruiters/Veolia` |
+| `smartrecruiters/Gameloft` | Teamtailor, `gameloft.teamtailor.com` |
+| `greenhouse/kentik` | acquired by Infoblox: Oracle `efpv.fa.us6.oraclecloud.com`, site `CX_1` |
+| `ashby/sanctuary` | `careers.kula.ai/sanctuary-ai` — no adapter, removed |
+
+Eleven are simply empty: the employer's careers page still points at the board
+being read. Three could not be determined (Coursera, FiscalNote, Autodesk).
+The full list is in `targets.json` under `_moved_note_2026_12_19`.
+
+Veolia has 2,465 postings and the SmartRecruiters adapter reads the first 500,
+which covered 18 of its 37 Canadian postings when measured. The per-company
+endpoint accepts `country=ca`; that follow-up is the next section.
+
+## Reading a large company by country, and remote roles filed abroad (2026-12-19)
+
+**Scope.** `targets.json` may carry `_scope`, keyed by platform and token:
+
+    "_scope": {"smartrecruiters": {"Veolia": {"countries": ["ca"],
+                                              "remote_countries": ["us"]}}}
+
+The token stays a plain string in its platform list, because `make_fast`,
+`inbox` and `board_health` treat SmartRecruiters entries as strings;
+`job_radar.scoped()` joins the two in memory where the task list is built.
+For a scoped company the adapter asks for `country=ca` (all 37 Canadian
+postings, where the unscoped read reached 18) and then
+`country=us&locationType=REMOTE` (36 postings). `board_health` still samples
+the unscoped company.
+
+**Remote roles filed abroad.** A remote posting under a US address classifies
+as `US-ONLY` and was dropped in pass 1, before its description was read, so a
+role open to people in Canada was invisible. The location says where the
+requisition lives; who may take it is in the text. Postings from
+`remote_countries` are marked `remote_abroad`, pass the location filter
+provisionally, and are decided after hydrate by `CANADA_ELIGIBLE`:
+
+- open to Canada → bucket `NA-REMOTE`, shown and scored like any other;
+- not → dropped, counted in the footer as "N remote abroad, not open to
+  Canada", and not claimed.
+
+The pattern is narrow on purpose. Of Veolia's 36 US remote postings, eight
+mention Canada or North America and seven mean it: "can be based anywhere in
+North America", "required to be eligible to lawfully work in Canada". The rest
+are a P.Eng. licence, site assignments in Canada and a service region. A bare
+"Canada" therefore proves nothing; the pattern wants a statement about where
+the person may live or be authorised to work.
+
+At first this applied only to postings an adapter marked. It was then measured
+across every board and widened; see the next section.
+
+## US remote postings on every board (2026-12-19)
+
+One read of all boards, 56,449 postings, counted what the location rule drops
+unread:
+
+| dropped on location | all titles | past title, level and age |
+|---|---|---|
+| remote, US address | 2,740 | 37 |
+| remote, no country ("Remote") | 1,412 | 18 |
+| remote, another foreign country | 1,515 | 58 (not read) |
+
+The 37 and the 18 were read. One was open to Canada: Chainguard's Senior
+Software Engineer, Developer Platform, "Location: US or Canada", which would
+score 22. CircleCI's "our team works across North America" describes the team
+and was rightly rejected. None of the 18 with no country qualified.
+
+So any posting that classifies `US-ONLY` and says remote in its location now
+takes the same path as an adapter-marked one: through pass 1 provisionally,
+decided on its description. Postings naming no country, and remote postings in
+other foreign countries, are still dropped unread.
+
+`CANADA_ELIGIBLE` gained the labelled form `Location: … Canada`, bounded to 40
+characters with no sentence break, because the first version missed the one
+real match.
+
+**Verdicts are remembered.** A posting found not open to Canada is written to
+`abroad_no` and not fetched again for `ABROAD_RECHECK_DAYS` (14), after which
+it is asked once more in case it was edited. It is deliberately not `seen`:
+that table means the radar showed the posting, and the mail lane reports it
+that way. A posting whose description would not load is not remembered, so
+the next sweep asks again. The footer reports all three: "not open to Canada",
+"description unread" and "already checked". Without the memory the same 36
+descriptions would be fetched on every sweep, 180 times a day.
+
+## Workday: a retry between slots, and a record of what was read (2026-12-19)
+
+The morning check said "13 of 59 Workday boards did NOT answer". Looking into
+it found two separate faults in how that was known at all.
+
+**The line was old.** It comes from `board_health`, which makes one request
+per board at 06:50 on weekdays. Read on a Saturday afternoon it was Friday
+morning's answer, 33 hours old, with nothing to say so. All 13 boards had been
+polled many times since.
+
+**"Answered" was the wrong question.** A tenant behind Cloudflare's challenge
+is read by 13 keyword terms when its full read is refused, and it reports an
+error only when every one of them fails. So a board can go days on a fraction
+of its postings and never appear in any list of failures. At 11:07 on the 19th
+only 5 boards errored, and 39 of 59 had fallen back to keywords.
+
+The sweeps kept no record of their own. Rebuilt from three days of logs, 48 of
+59 boards had been refused outright at least once, and seven had gone 36 hours
+or more between reads: Manulife, TD Bank, Canadian Tire, Telus Health, Alberta
+Motor Association, McGill and ENMAX. The limit for a posting reaching the mail
+digest is a day.
+
+### What changed
+
+`reads.py` and the `board_reads` table. Every sweep that polls a paced
+platform writes, per board, one of three outcomes:
+
+| outcome | meaning |
+|---|---|
+| full | the whole Canadian board in one empty query, or, for a board too big to page (PwC, CIBC), every keyword term answered |
+| part | the full read was refused and some terms got through |
+| refused | every request refused |
+
+A refused full read that then gets all 13 terms is still *part*: the keyword
+read is a strict subset of the full one (UBC, 29 jobs against 123). The adapter
+now counts answered terms in `WD_TERMS` so the difference is visible.
+
+The outcome is written in the same transaction as the claims in `seen`. "Read
+in full" has to mean the postings were filed; a run that reads a board and
+then rolls back must not excuse it from a retry. For the same reason `--all`,
+`--no-claim` and `--seed` neither write the record nor act on it.
+
+`retry_hours` in `_cadence`. Workday is polled at 07, 11, 15 and 19. At 09, 13
+and 17 it is still skipped, except for boards whose **last attempt was not a
+full read**, which get one more try. Three decisions in that:
+
+- **Only the boards that need it.** Adding the same hours to `hours` would
+  have asked all 59 again, including the 11 that have never been refused.
+- **Midway between slots.** The challenge comes in waves: the two runs of a
+  slot hour, 30 minutes apart, fail together (39 and 40 refused; 0 and 1).
+  A retry at :37 of the same hour already exists and buys little.
+- **Once per clock hour**, though the lane runs twice in it. That keeps the
+  cost fixed at one attempt, which is what the refusal ceiling is sized from:
+  59 boards x (8 polls + 3 retries) = 649 lines in a fully refused day, up
+  from 472. `job_radar.polls_per_day` is the one place that arithmetic lives;
+  selftest and the tests both call it.
+
+A malformed `retry_hours` sends **no** retries and says so in the footer. That
+is the opposite of how a malformed `hours` fails, deliberately: the slots are
+the coverage and fail toward polling; a retry is extra requests and must not
+go out on a typo.
+
+The morning check now gives the health snapshot its age ("taken 33h ago, Fri
+06:53 - STALE") and, under it, prints from `board_reads` how many boards were
+read in full in the last 24 hours and names the ones that were not.
+
+### What it does not do
+
+It does not get past the challenge, and nothing here tries to. A board that
+Cloudflare refuses on every request is refused three more times a day. The
+gain is for the common case, where a board is refused in one wave and answers
+in the next. Nights are unchanged: no lane runs between 19:37 and 07:07, so a
+board refused at 19:00 still waits twelve hours.
+
+## LinkedIn reposts: a job is not its link (2026-12-20)
+
+The request was "our tool must check if we already have that job in our
+tracker", and the mail lane already did - by link, in five places. That was
+the hole. LinkedIn gives a reposted job a new number, so every one of those
+checks called it new. Measured on the tracker as it stood that morning: 249 of
+542 rows came from LinkedIn mail, and 41 of them repeated a company and title
+already in the file.
+
+The tracker's own guard could not catch them, and for a good reason.
+`find_tracker_dupe` lets a same-source repeat through on purpose, because one
+ATS board listing a title twice is two reqs (TMX opened three "DevOps Analyst"
+reqs in a day). A LinkedIn repost is exactly a same-source repeat. The rule is
+right for boards and wrong for a publisher that renumbers, so it was left
+alone and the mail lane got its own check, in `reposts.py`.
+
+Three decisions worth keeping:
+
+- **Location is compared more strictly inside one publisher than between
+  two.** Between publishers a vague "Canada" matches any city, because two
+  channels describe one req differently. One publisher describes it the same
+  way each time, so there "Canada" against "Toronto, ON" is two jobs. Replayed
+  over the 41: 28 are reposts, 13 name a different place and stay separate.
+- **Deleting has to remember the job, not the link.** `dismissed` held the
+  URL, so a deleted job came back under its next number. `dismissed_job` holds
+  employer, title, location, source and date, written by the web app at delete
+  time. The 280 rows deleted that morning were backfilled from the backup
+  taken before the delete.
+- **The in-run merge only looks at rows that were about to be pushed.** Two
+  numbers for one job in the same night are pushed once. If the merge ran over
+  every row, a copy that is listed-but-not-pushed (carried for a week, say)
+  could absorb a fresh copy and the job would be pushed by neither.
+
+What it costs: an employer that really opens a second req with the same title
+in the same place has it held back as a repost of the first. It is still in
+the digest, flagged with the row or the deletion it matched, and both memories
+let go after 60 days.
+
+The same change stopped the nightly run downloading mail it had already
+handled. It used to fetch every message whole and then look at the
+Message-ID; it now asks for that one header for the whole window in a single
+command and skips the bodies it has seen. Anything unclear - a failed command,
+a reply it cannot parse, a message with no Message-ID - is downloaded as
+before.
+
+## Being asked to slow down, and not downloading what has not changed (2026-12-21)
+
+A review of where the next 429 would come from. Workday aside, no host had
+refused a request since Ashby in early November - but three hosts carry about
+18,000 of the radar's requests a day with no pacing at all (Greenhouse
+~10,000, SmartRecruiters ~4,600, Lever ~3,640), the mail lane adds boards to
+them every night without anyone deciding to, and Ashby had started refusing on
+exactly the day its list grew from 55 to 95.
+
+Two things were missing.
+
+**Nothing listened to a 429.** `req()` rightly does not resend a refused
+request, but every other request to that host still went out - the rest of the
+burst, and the whole burst again five minutes later. Now the first real 429
+closes the HOST: `fetchcore` raises `BackingOff` before sending, for as long
+as `Retry-After` asked, or 15 minutes doubling to 6 hours when the server gave
+no figure. The first answer after a wait clears it. The sweep keeps the waits
+in `.backoff.json` so the fast lane honours what the 30-minute lane was told.
+
+- A Cloudflare challenge is excluded although it arrives as a 429. It is
+  decided per request and waiting does not clear it, so backing off would only
+  blind tenants that are read between waves.
+- Boards not asked are ONE footer line per host, not an error each, and
+  `board_health` leaves their counters alone - otherwise three quiet mornings
+  would raise a "dead board" alert for 201 working boards.
+- A plain 429 used to be filed under "Dead boards - run discover.py", which is
+  an instruction to prune a live board. It has its own heading now.
+- Only the command line names the shared file (`share_http_state`), never
+  `main()`. The tests drive `main()` with fake adapters and fake 429s; had
+  `main()` named the real file, running the test suite would have closed real
+  hosts for the real lanes.
+
+**Every poll downloaded the whole board.** Measured: Greenhouse, Lever and
+SmartRecruiters each send an ETag and each answer 304 with an empty body when
+it is sent back, against 293 kB for a single Lever board. `req(url,
+cond=True)` keeps the body and its ETag in `.httpcache/` and returns the kept
+body on 304. The request count is unchanged; what they have to send is not.
+
+The risk in any cache is that it lies quietly, so: a copy older than six
+hours is never offered, which means every board is downloaded whole at least
+four times a day whatever the server claims; and a 304 for a copy that will
+not parse is thrown away and the request made again plainly.
+
+Not done, on purpose: pacing Greenhouse, Lever or SmartRecruiters in advance.
+None has ever refused, and a gap invented without a measurement is a guess
+that slows every sweep. If one of them does start refusing, the back-off
+holds the line and the footer says so, and that is the day to measure a gap
+the way Ashby's was.

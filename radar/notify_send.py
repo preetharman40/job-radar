@@ -5,6 +5,7 @@ notify_send.py - the one way anything in this tool reaches your phone.
     notify_send.py --title "..." --message "..." [--priority 4] [--tags warning]
     notify_send.py --drain          # try to deliver anything queued, then exit
     notify_send.py --status         # how many are queued and how old
+    notify_send.py --heartbeat      # re-arm the "VM is down" alert, see below
 
 Before this, four places pushed to ntfy independently - job_radar.notify(),
 cronwrap.sh, watchdog.sh and alert.sh - each with its own curl or urllib call,
@@ -41,6 +42,20 @@ NTFY_FILE = os.path.join(HERE, ".ntfy_topic")
 MAX_QUEUE = 100
 MAX_AGE_H = 48
 TRIES = 3
+# The dead man's switch. Every other alert here is sent BY this machine, so
+# none can report that the machine is off: on 2026-12-16 the VM was down for
+# 3h43m and the phone heard about it five minutes after it came back.
+#
+# ntfy holds a message for later delivery and replaces it when another arrives
+# with the same sequence id. So each beat schedules the alert HEARTBEAT_MIN
+# from now, the next beat pushes it back, and it is delivered only if the
+# beats stop. The clock that matters is ntfy's, not ours.
+#
+# 45 minutes is three missed beats of the 15-minute watchdog, so a reboot or
+# one failed request stays quiet. 96 beats a day, of the 250 ntfy.sh allows.
+HEARTBEAT_MIN = 45
+HEARTBEAT_ID = "radar-heartbeat"
+HEARTBEAT_FILE = os.path.join(HERE, ".heartbeat")
 UA = "Mozilla/5.0 (X11; Linux x86_64) job-radar"
 
 
@@ -170,6 +185,42 @@ def send(payload, tp=None, verbose=True):
     return False
 
 
+def heartbeat(tp=None, now=None):
+    """Push the "VM is down" alert back. -> None if armed, else the reason.
+
+    Never queued, unlike send(): a beat says "alive now", and delivering it
+    late would postpone the alert on the word of a machine that may since
+    have died. HEARTBEAT_FILE records the last beat ntfy accepted, so the
+    selftest can tell when the switch has stopped being armed.
+    """
+    tp = tp or topic()
+    if not tp:
+        return "no ntfy topic configured"
+    now = time.time() if now is None else now
+    at = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
+    reason = deliver({
+        "title": "JOB RADAR VM IS DOWN",
+        "message": f"No heartbeat since {at}. The VM is off, frozen or has "
+                   f"no network, so no boards are being polled.",
+        "priority": 4, "tags": ["skull"],
+        "delay": f"{HEARTBEAT_MIN}m", "sequence_id": HEARTBEAT_ID}, tp)
+    if reason is None:
+        tmp = HEARTBEAT_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.write(f"{now:.0f}\n")
+        os.replace(tmp, HEARTBEAT_FILE)
+    return reason
+
+
+def heartbeat_age():
+    """Minutes since ntfy last accepted a beat, or None if it never has."""
+    try:
+        with open(HEARTBEAT_FILE) as fh:
+            return (time.time() - float(fh.read())) / 60
+    except (OSError, ValueError):
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--title", default="job radar")
@@ -180,7 +231,17 @@ def main():
     ap.add_argument("--drain", action="store_true",
                     help="only flush the queue, send nothing new")
     ap.add_argument("--status", action="store_true")
+    ap.add_argument("--heartbeat", action="store_true",
+                    help="postpone the 'VM is down' alert by another "
+                         f"{HEARTBEAT_MIN} minutes")
     a = ap.parse_args()
+
+    if a.heartbeat:
+        reason = heartbeat()
+        print(f"  heartbeat NOT sent ({reason})" if reason else
+              f"  heartbeat sent - your phone hears if the next "
+              f"{HEARTBEAT_MIN} minutes are silent")
+        return 1 if reason else 0
 
     if a.status:
         rows = _load()

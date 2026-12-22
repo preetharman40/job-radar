@@ -89,252 +89,103 @@
   ],
   "greenhouse": [
     "appnovation",
-    "aylo",
     "beyondtrust",
     "braze",
+    "canonical",
     "capco",
     "catonetworks",
-    "censys",
-    "coconutsoftware",
+    "chainguard",
+    "clutch",
     "contactmonkey",
+    "databricks",
     "dropbox",
     "elastic",
     "fivetran",
     "geotab",
     "gitlab",
     "globalrelay",
+    "hootsuite",
     "instacart",
-    "later",
+    "jfrog",
+    "kaseya",
+    "mercury",
+    "motus",
     "okta",
+    "pagerduty",
     "stackadapt",
-    "stay22",
+    "stripe",
+    "strivecapitalcorporation",
     "tailscale",
+    "tanium",
     "tenstorrent",
-    "trolley",
-    "workleap"
+    "zafinlabsamericasinc"
   ],
   "lever": [
+    "baselane",
     "crypto",
+    "eqbank",
+    "magnetforensics",
+    "matchgroup",
+    "numeris",
+    "pointclickcare",
     "smiledigitalhealth",
-    "sophos",
-    "telesat"
+    "telesat",
+    "veeva",
+    "waabi",
+    "waveapps"
   ],
   "ashby": [
     "1password",
-    "airbyte",
-    "benevity",
+    "ashby",
+    "baseten",
+    "camunda",
     "cerebras",
     "clickhouse",
-    "coder",
     "cohere",
+    "docker",
     "elevenlabs",
-    "facilityos",
-    "homebase",
-    "influxdata",
+    "klue",
     "lightspeedhq",
     "maintainx",
-    "people-culture-talent",
-    "reflow",
-    "resend",
+    "nylas",
+    "opslevel",
+    "redis",
+    "safe",
+    "sophos",
     "supabase",
     "telus-digital"
   ],
   "recruitee": [],
   "rippling": [
     "nesto",
-    "rentsync_careers"
+    "pythian"
   ],
   "workable": [
-    "irth-solutions",
-    "swtch-energy"
+    "borrowell",
+    "mlabs"
   ],
   "smartrecruiters": [
+    "AECOM2",
     "AccorHotel",
     "AristaNetworks",
     "EgisGroup",
     "GDMSI",
+    "GenerixGroup",
+    "Intelerad",
+    "LGIHealthcareSolutionsSanteInc",
+    "MUFGInvestorServices",
     "Medfar",
+    "Miratech1",
     "Scalian",
+    "ServiceNow",
     "Ubisoft2"
   ],
-  "breezy": [
-    "auctria"
+  "breezy": [],
+  "bamboohr": [
+    "opalrt",
+    "euna"
   ],
-  "workday": [
-    {
-      "name": "RBC",
-      "tenant": "rbc",
-      "cluster": "wd3",
-      "site": "RBCGLOBAL1",
-      "country_facet": "Country"
-    },
-    {
-      "name": "BMO",
-      "tenant": "bmo",
-      "cluster": "wd3",
-      "site": "External",
-      "country_facet": "Country"
-    },
-    {
-      "name": "TD Bank",
-      "tenant": "td",
-      "cluster": "wd3",
-      "site": "TD_Bank_Careers",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "CIBC",
-      "tenant": "cibc",
-      "cluster": "wd3",
-      "site": "search",
-      "country_facet": "Country",
-      "max_pages": 15
-    },
-    {
-      "name": "Sun Life",
-      "tenant": "sunlife",
-      "cluster": "wd3",
-      "site": "Experienced-Jobs",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Manulife",
-      "tenant": "manulife",
-      "cluster": "wd3",
-      "site": "MFCJH_Jobs",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Thomson Reuters",
-      "tenant": "thomsonreuters",
-      "cluster": "wd5",
-      "site": "External_Career_Site",
-      "country_facet": "Location_Country"
-    },
-    {
-      "name": "Enbridge",
-      "tenant": "enbridge",
-      "cluster": "wd3",
-      "site": "enbridge_careers",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "Canadian Tire",
-      "tenant": "canadiantirecorporation",
-      "cluster": "wd3",
-      "site": "Enterprise_External_Careers_Site",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "Suncor",
-      "tenant": "suncor",
-      "cluster": "wd1",
-      "site": "Suncor_External",
-      "country_facet": "locationCountry"
-    },
-    {
-      "name": "UBC",
-      "tenant": "ubc",
-      "cluster": "wd10",
-      "site": "ubcstaffjobs",
-      "country_facet": null
-    },
-    {
-      "name": "Desjardins",
-      "tenant": "desjardins",
-      "cluster": "wd10",
-      "site": "Desjardins"
-    },
-    {
-      "name": "Interac",
-      "tenant": "interac",
-      "cluster": "wd3",
-      "site": "Interac",
-      "country_facet": null
-    },
-    {
-      "name": "Workday",
-      "tenant": "workday",
-      "cluster": "wd5",
-      "site": "Workday",
-      "country_facet": null
-    },
-    {
-      "name": "Ledcor",
-      "tenant": "ledcor",
-      "cluster": "wd3",
-      "site": "Ledcor_External",
-      "country_facet": null
-    },
-    {
-      "name": "TC Energy",
-      "tenant": "tcenergy",
-      "cluster": "wd3",
-      "site": "CAREER_SITE_TC",
-      "country_facet": "Country"
-    },
-    {
-      "name": "TMX Group",
-      "tenant": "tmx",
-      "cluster": "wd3",
-      "site": "TMX_Careers"
-    },
-    {
-      "name": "PwC Canada",
-      "tenant": "pwc",
-      "cluster": "wd3",
-      "site": "Global_Experienced_Careers",
-      "max_pages": 2
-    },
-    {
-      "name": "Autodesk",
-      "tenant": "autodesk",
-      "cluster": "wd1",
-      "site": "Ext"
-    },
-    {
-      "name": "Broadridge",
-      "tenant": "broadridge",
-      "cluster": "wd5",
-      "site": "Careers"
-    },
-    {
-      "name": "BDO Canada",
-      "tenant": "bdo",
-      "cluster": "wd3",
-      "site": "BDO"
-    },
-    {
-      "name": "Nasdaq",
-      "tenant": "nasdaq",
-      "cluster": "wd1",
-      "site": "Global_External_Site"
-    },
-    {
-      "name": "Onepoint",
-      "tenant": "onepoint",
-      "cluster": "wd3",
-      "site": "WepointCA"
-    },
-    {
-      "name": "Proofpoint",
-      "tenant": "proofpoint",
-      "cluster": "wd5",
-      "site": "ProofpointCareers"
-    },
-    {
-      "name": "TD SYNNEX",
-      "tenant": "synnex",
-      "cluster": "wd5",
-      "site": "hyvecareers"
-    },
-    {
-      "name": "Accenture",
-      "tenant": "accenture",
-      "cluster": "wd103",
-      "site": "AccentureCareers"
-    }
-  ],
+  "workday": [],
   "phenom": [
     {
       "name": "Bell",
@@ -347,6 +198,10 @@
     {
       "name": "Just Eat Takeaway / SkipTheDishes",
       "base": "https://careers.justeattakeaway.com/global/en"
+    },
+    {
+      "name": "McCain Foods",
+      "base": "https://careers.mccain.com/us/en"
     }
   ],
   "successfactors": [
@@ -363,9 +218,17 @@
       "base": "https://jobs.canadalife.com"
     },
     {
+      "name": "Purolator",
+      "base": "https://careers.purolator.com"
+    },
+    {
       "name": "University of Toronto",
       "base": "https://jobs.utoronto.ca",
       "default_location": "Toronto, ON"
+    },
+    {
+      "name": "Celestica",
+      "base": "https://careers.celestica.com"
     },
     {
       "name": "Imperial Oil",
@@ -377,52 +240,34 @@
       "base": "https://jobsearch.alstom.com"
     }
   ],
-  "oracle": [],
-  "jobvite": [],
-  "html": [],
-  "taleo": [
+  "oracle": [
     {
-      "name": "Alberta Health Services",
-      "base": "https://careers.albertahealthservices.ca",
-      "search_id": "146469417",
-      "queries": [
-        [
-          "category",
-          "177"
-        ],
-        [
-          "keywords",
-          "analyst"
-        ],
-        [
-          "keywords",
-          "cloud"
-        ],
-        [
-          "keywords",
-          "infrastructure"
-        ],
-        [
-          "keywords",
-          "network"
-        ],
-        [
-          "keywords",
-          "security"
-        ]
-      ]
+      "name": "Fortinet",
+      "host": "edel.fa.us2.oraclecloud.com",
+      "site": "CX_2001",
+      "site_number": "CX_2001"
     }
   ],
+  "jobvite": [],
+  "html": [
+    {
+      "name": "City of Calgary",
+      "url": "https://www.calgary.ca/careers.html",
+      "link_re": "recruiting\\.calgary\\.ca",
+      "default_location": "Calgary, AB",
+      "description": {
+        "start": "id=HRS_SCH_PSTDSC_DESCRLONG\\$\\d+\\s*>",
+        "end": "<div[^>]*id='win0div\\$ICField",
+        "cookies": true
+      }
+    }
+  ],
+  "taleo": [],
   "wpjobs": [
     {
       "name": "David Aplin Group",
       "base": "https://www.aplin.com",
       "type": "job-listings"
-    },
-    {
-      "name": "Raise Recruiting",
-      "base": "https://raise.jobs",
-      "type": "matador-job-listings"
     }
   ],
   "amazon": [
@@ -437,16 +282,11 @@
       "base": "https://jobs.ea.com/en_US/careers"
     }
   ],
-  "teamtailor": [
-    {
-      "name": "commonsku",
-      "base": "https://commonsku.na.teamtailor.com"
-    }
-  ],
+  "teamtailor": [],
   "ultipro": [
     {
-      "name": "Haventree Bank",
-      "board": "https://recruiting.ultipro.ca/HAV5100HBANK/JobBoard/cac8df59-088b-4449-aa9d-7a419f8521f1"
+      "name": "Paymentus",
+      "board": "https://recruiting.ultipro.ca/PAY5000PAYCC/JobBoard/577632a2-3244-45f9-8cc3-e1457962ea52"
     }
   ],
   "jobbank": [],

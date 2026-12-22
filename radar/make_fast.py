@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKEN_SRC = ("greenhouse", "lever", "ashby", "recruitee", "rippling",
-              "workable", "smartrecruiters", "breezy")
+              "workable", "smartrecruiters", "breezy", "bamboohr")
 DICT_SRC = ("workday", "phenom", "successfactors", "oracle", "jobvite", "html",
              "taleo", "wpjobs", "amazon", "avature", "teamtailor", "ultipro", "jobbank",
              "insightglobal")
@@ -57,7 +57,30 @@ DICT_SRC = ("workday", "phenom", "successfactors", "oracle", "jobvite", "html",
 # Crawl-delay, so this is a judgement about not being the reason it closes,
 # rather than a rule being honoured. The 30-minute lane already polls it 26
 # times a day, which is ample for a board whose reqs are not minutes-fresh.
-NEVER_FAST = ("jobbank", "insightglobal")
+# workday was added on 2026-11-18, after the thing this comment block had
+# been predicting in writing since October actually happened.
+#
+# 29 Workday boards expand to 377 fetch tasks, because each one is swept once
+# per keyword query. At 156 fast-lane runs a day that is 58,812 requests to
+# myworkdayjobs.com, against 16,562 from the 637 tasks the 30-minute lane
+# sweeps 26 times - so the 5-minute lane was 78% of a 75,374-request daily
+# total from one residential IP. Workday's Cloudflare started refusing us on
+# 2026-11-15 and by the 16th was returning 62,093 429s a day; every tenant,
+# including RBC, BMO and TD Bank, which had worked for months.
+#
+# The fix is the one the insightglobal note below already argues for, and the
+# sentence it uses - "two lanes that overlap on the same host is exactly what
+# produced 285 rate-limit errors in a day on Workday" - turned out to be an
+# understatement by a factor of 200. Lowering WD_TENANT_BURST, which is what
+# ratecheck's own message recommends, is the wrong lever: it paces requests
+# WITHIN a run and does not change how many runs there are.
+#
+# The cost is real and worth stating: a Workday req is now seen within 30
+# minutes instead of 5. These are banks, insurers and enterprises whose
+# postings are not minutes-fresh, and 26 sweeps a day is what every other
+# slow-moving board gets. A board we are allowed to read every half hour
+# beats one that answers 429 to everything.
+NEVER_FAST = ("jobbank", "insightglobal", "workday")
 
 
 def _fast_ok(t):
